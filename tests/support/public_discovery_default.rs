@@ -160,7 +160,7 @@ pub(super) fn run() {
     install_counters(a_pid, REFERRAL_CHAIN, REFERRAL_PORT, &["tcp"]);
     install_counters(a_pid, DNS_CHAIN, "53", &["tcp", "udp"]);
 
-    for role in ["referral", "bootstrap", "a", "b"] {
+    for role in ["referral", "bootstrap", "b", "a"] {
         fs::write(temp.join(format!("start-{role}")), "start").expect("release namespace child");
         wait_for_file(&temp.join(format!("ready-{role}")));
     }
@@ -199,17 +199,16 @@ pub(super) fn run() {
         let client_log = read_log(&temp.join("node-a.log"));
         let seed_log = read_log(&temp.join("node-bootstrap.log"));
         let connected = bootstrap[0] > 0 && dns[0] > 0 && seed_log.contains(&seed_connection);
-        if connected
-            && seed_log.contains(&seed_to_referral)
-            && seed_log.contains("request: FindNode { num_closer_peers:")
-            && client_log.contains("event=relay_listen_address_ready")
-            && client_log.contains(&scoped_referral)
-        {
+        let seed_knows_referral = seed_log.contains(&seed_to_referral);
+        let find_node = seed_log.contains("request: FindNode { num_closer_peers:");
+        let reservation = client_log.contains("event=relay_listen_address_ready");
+        let referral_attempt = client_log.contains(&scoped_referral);
+        if connected && seed_knows_referral && find_node && reservation && referral_attempt {
             break;
         }
         assert!(
             Instant::now() < deadline,
-            "no authenticated default-link seed, automatic reservation, and scoped referral attempt"
+            "public discovery did not reach all pre-cutover checks: seed={connected}, seed_knows_referral={seed_knows_referral}, find_node={find_node}, reservation={reservation}, referral_attempt={referral_attempt}",
         );
         if connected {
             // Generate demand after the holdoff and handshake, not before
