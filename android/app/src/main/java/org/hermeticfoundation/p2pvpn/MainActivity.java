@@ -828,8 +828,15 @@ public final class MainActivity extends Activity implements P2pVpnService.Listen
             Toast.makeText(this, R.string.diagnostics_unavailable, Toast.LENGTH_SHORT).show();
             return;
         }
+        binder.createDiagnosticReport(this::chooseDiagnosticDestination);
+    }
+
+    private void chooseDiagnosticDestination(String report) {
+        if (isFinishing() || isDestroyed()) {
+            return;
+        }
         try {
-            pendingDiagnosticReport = binder.createDiagnosticReport();
+            pendingDiagnosticReport = report;
             Intent destination = new Intent(Intent.ACTION_CREATE_DOCUMENT);
             destination.addCategory(Intent.CATEGORY_OPENABLE);
             destination.setType("application/json");

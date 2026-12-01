@@ -96,6 +96,16 @@ public final class RuntimeStatusSnapshotTest {
     }
 
     @Test
+    public void stoppedRuntimeHasNoNetworkSnapshotsAndRequiresRestart() throws Exception {
+        JSONObject value =
+                new JSONObject("{\"phase\":\"stopped\",\"detail\":null,\"lines\":[],\"networks\":[]}");
+        P2pVpnService.RuntimeStatusSnapshot status =
+                P2pVpnService.RuntimeStatusSnapshot.from(value, Collections.singletonList(ALPHA));
+        assertTrue(status.networks.isEmpty());
+        assertTrue(status.requiresWholeRuntimeRestart());
+    }
+
+    @Test
     public void rejectsMalformedKnownPeerSnapshots() throws Exception {
         String malformedNetwork =
                 network(ALPHA, "running", null, 1).replace(

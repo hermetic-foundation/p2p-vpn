@@ -8,9 +8,9 @@ import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import org.junit.Test;
 
-public final class ServiceHealthPollingTest {
+public final class ServiceVpnPolicyFallbackTest {
     @Test
-    public void connectedModeEventRetainsHealthPolling() throws Exception {
+    public void legacyConnectedModeEventKeepsOnePolicyFallback() throws Exception {
         ServiceRuntimeWorker.Dispatcher dispatcher = new ServiceRuntimeWorker.Dispatcher();
         ServiceRuntimeWorker.Scope scope = dispatcher.open(() -> {});
         try {
@@ -19,7 +19,7 @@ public final class ServiceHealthPollingTest {
             set(service, "connected", true);
             set(service, "desiredConnected", true);
             ScheduledFuture<?> previous = scope.schedule(() -> {}, 1, TimeUnit.DAYS);
-            set(service, "statusFuture", previous);
+            set(service, "vpnPolicyFuture", previous);
             Method changed = P2pVpnService.class.getDeclaredMethod("vpnManagerModeChanged", VpnMode.class);
             changed.setAccessible(true);
             scope.schedule(() -> {
@@ -27,11 +27,12 @@ public final class ServiceHealthPollingTest {
                     ScheduledFuture<?> before = previous;
                     for (int event = 0; event < 3; event++) {
                         changed.invoke(service, VpnMode.manual());
-                        ScheduledFuture<?> next = (ScheduledFuture<?>) get(service, "statusFuture");
-                        assertNotNull("connected mode event must retain a health poll", next);
+                        ScheduledFuture<?> next = (ScheduledFuture<?>) get(service, "vpnPolicyFuture");
+                        assertNotNull("legacy connected mode must retain a policy check", next);
                         assertFalse(next.isCancelled());
                         assertFalse(next.isDone());
-                        assertTrue(before == next || before.isCancelled());
+                        assertNotSame(before, next);
+                        assertTrue(before.isCancelled());
                         assertTrue("mode events must not accumulate timers", scope.pendingTaskCount() <= 2);
                         before = next;
                     }

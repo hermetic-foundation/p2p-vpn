@@ -52,7 +52,9 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Consumer;
 import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
@@ -81,7 +83,7 @@ public final class P2pVpnService extends VpnService {
     private static final int NOTIFICATION_ID = 1;
     private static final long PAIRING_TIMEOUT_SECONDS = 600;
     private static final long PAIRING_POLL_MILLIS = 1_000;
-    private static final long STATUS_POLL_MILLIS = 2_000;
+    private static final long VPN_POLICY_FALLBACK_MILLIS = 2_000;
     private static final long BLOCKED_MODE_POLL_MILLIS = 30_000;
     private static final long NETWORK_RECONNECT_DELAY_MILLIS = 1_500;
     private static final long MAX_RECONNECT_DELAY_MILLIS = 30_000;
@@ -141,7 +143,8 @@ public final class P2pVpnService extends VpnService {
     private WifiManager.MulticastLock pairingMulticastLock;
     private ScheduledFuture<?> reconnectFuture;
     private ScheduledFuture<?> underlayRecoveryFuture;
-    private ScheduledFuture<?> statusFuture;
+    private ScheduledFuture<?> vpnPolicyFuture;
+    private LifecycleListener lifecycleListener;
     private ScheduledFuture<?> pairingFuture;
 
     private AndroidProfile profile;
@@ -287,7 +290,7 @@ public final class P2pVpnService extends VpnService {
         retireServiceScope();
         cancel(reconnectFuture);
         cancel(underlayRecoveryFuture);
-        cancel(statusFuture);
+        cancel(vpnPolicyFuture);
         cancel(pairingFuture);
         cancelProfileJoinBestEffort();
         if (debugInstance == this) {
@@ -405,13 +408,13 @@ public final class P2pVpnService extends VpnService {
             }
             return;
         }
-        cancel(statusFuture);
-        statusFuture = null;
+        cancel(vpnPolicyFuture);
+        vpnPolicyFuture = null;
         if (desiredConnected && !connected && !operationInProgress) {
             startConnection("Restoring after VPN mode changed");
         } else {
             if (connected) {
-                scheduleStatusPoll();
+                scheduleVpnPolicyFallback();
             }
             publishSnapshot();
         }
@@ -540,9 +543,12 @@ public final class P2pVpnService extends VpnService {
                     // detachFd transferred ownership of the descriptor to the native runtime.
                 }
             }
+            LifecycleListener listener = new LifecycleListener();
+            lifecycleListener = listener;
             JSONObject initialStatus =
                     NativeResponse.objectValue(
-                            NativeBridge.nativeStartNetworks(runtimePlan.requestJson, tunFd));
+                            NativeBridge.nativeStartNetworksWithListener(
+                                    runtimePlan.requestJson, tunFd, listener));
             RuntimeStatusSnapshot started =
                     RuntimeStatusSnapshot.from(initialStatus, runtimePlan.networkIds);
             activeNetworkIds = runtimePlan.networkIds;
@@ -561,7 +567,8 @@ public final class P2pVpnService extends VpnService {
             cancel(reconnectFuture);
             reconnectFuture = null;
             connectionDetail = started.describeConnection();
-            scheduleStatusPoll();
+            listener.run();
+            scheduleVpnPolicyFallback();
             if (activePairing != null) {
                 schedulePairingResume(0);
             }
@@ -586,8 +593,9 @@ public final class P2pVpnService extends VpnService {
     private void stopNativeRuntime() {
         boolean wasConnected = connected;
         underlayRecoveryPolicy.reset();
-        cancel(statusFuture);
-        statusFuture = null;
+        lifecycleListener = null;
+        cancel(vpnPolicyFuture);
+        vpnPolicyFuture = null;
         try {
             NativeResponse.objectValue(NativeBridge.nativeStop());
         } catch (P2pVpnException | RuntimeException | LinkageError error) {
@@ -723,23 +731,60 @@ public final class P2pVpnService extends VpnService {
         publishSnapshot();
     }
 
-    private void scheduleStatusPoll() {
-        cancel(statusFuture);
-        statusFuture =
-                worker.schedule(this::pollNativeStatus, STATUS_POLL_MILLIS, TimeUnit.MILLISECONDS);
+    private final class LifecycleListener implements Runnable {
+        private final AtomicBoolean queued = new AtomicBoolean();
+
+        @Override
+        public void run() {
+            if (!queued.compareAndSet(false, true)) {
+                return;
+            }
+            worker.execute(() -> {
+                queued.set(false);
+                if (lifecycleListener == this && connected) {
+                    readNativeStatus(!listeners.isEmpty());
+                }
+            });
+        }
+    }
+
+    private void scheduleVpnPolicyFallback() {
+        // Keep policy checks where VPN manager events are unavailable or LAN
+        // permission change delivery has not been verified.
+        if (connected &&
+                (Build.VERSION.SDK_INT < 33 || LocalNetworkPermission.isRequired(this))) {
+            cancel(vpnPolicyFuture);
+            vpnPolicyFuture = worker.schedule(this::checkVpnPolicy,
+                    VPN_POLICY_FALLBACK_MILLIS, TimeUnit.MILLISECONDS);
+        }
     }
 
     private void scheduleBlockedModePoll() {
-        cancel(statusFuture);
-        statusFuture =
+        cancel(vpnPolicyFuture);
+        vpnPolicyFuture =
                 worker.schedule(
-                        this::pollNativeStatus,
+                        this::checkVpnPolicy,
                         BLOCKED_MODE_POLL_MILLIS,
                         TimeUnit.MILLISECONDS);
     }
 
-    private void pollNativeStatus() {
-        statusFuture = null;
+    private void checkVpnPolicy() {
+        vpnPolicyFuture = null;
+        VpnMode previous = vpnMode;
+        if (!checkRuntimePolicy()) {
+            return;
+        }
+        if (connected) {
+            if (!previous.equals(vpnMode)) {
+                publishSnapshot();
+            }
+            scheduleVpnPolicyFallback();
+        } else if (desiredConnected) {
+            startConnection("Restoring after blocked connections were disabled");
+        }
+    }
+
+    private boolean checkRuntimePolicy() {
         refreshVpnMode(false);
         if (!vpnMode.permitsOverlayConnection()) {
             if (connected) {
@@ -749,22 +794,26 @@ public final class P2pVpnService extends VpnService {
             if (desiredConnected) {
                 scheduleBlockedModePoll();
             }
-            return;
-        }
-        if (!connected) {
-            if (desiredConnected) {
-                startConnection("Restoring after blocked connections were disabled");
-            }
-            return;
+            return false;
         }
         if (!LocalNetworkPermission.isGranted(this)) {
             stopForMissingLocalNetworkPermission();
+            return false;
+        }
+        return true;
+    }
+
+    private void readNativeStatus(boolean diagnostics) {
+        if (!connected || !checkRuntimePolicy()) {
             return;
         }
         boolean runtimeFailed = false;
         String failure = null;
         try {
-            JSONObject status = NativeResponse.objectValue(NativeBridge.nativeStatus());
+            recordDiagnosticEvent(diagnostics ? "native_diagnostic_snapshot_requested"
+                    : "native_lifecycle_snapshot_requested");
+            JSONObject status = NativeResponse.objectValue(diagnostics
+                    ? NativeBridge.nativeStatus() : NativeBridge.nativeLifecycleStatus());
             RuntimeStatusSnapshot runtimeStatus =
                     RuntimeStatusSnapshot.from(status, activeNetworkIds);
             networkRuntimeStatuses = runtimeStatus.networks;
@@ -777,11 +826,13 @@ public final class P2pVpnService extends VpnService {
             } else {
                 connectionDetail = runtimeStatus.describeConnection();
             }
-            List<String> metrics = runtimeStatus.metrics;
-            latestRuntimeSummary =
-                    runtimeSummaryAccumulator.observe(RuntimeSummary.fromLines(metrics));
-            latestRuntimeDiagnostics = RuntimeDiagnostics.fromLines(metrics);
-            peerDetail = latestRuntimeSummary.describe();
+            if (diagnostics) {
+                List<String> metrics = runtimeStatus.metrics;
+                latestRuntimeSummary =
+                        runtimeSummaryAccumulator.observe(RuntimeSummary.fromLines(metrics));
+                latestRuntimeDiagnostics = RuntimeDiagnostics.fromLines(metrics);
+                peerDetail = latestRuntimeSummary.describe();
+            }
         } catch (P2pVpnException | RuntimeException | LinkageError error) {
             runtimeFailed = true;
             failure = failureMessage(error);
@@ -796,9 +847,6 @@ public final class P2pVpnService extends VpnService {
             return;
         }
         publishSnapshot();
-        if (connected) {
-            scheduleStatusPoll();
-        }
     }
 
     private void reportLockdownBlocked() {
@@ -1520,7 +1568,7 @@ public final class P2pVpnService extends VpnService {
             operationInProgress = false;
             publishSnapshot();
             if (mutationSucceeded && connected) {
-                scheduleStatusPoll();
+                readNativeStatus(true);
             }
         }
     }
@@ -1542,7 +1590,7 @@ public final class P2pVpnService extends VpnService {
             operationInProgress = false;
             publishSnapshot();
             if (mutationSucceeded && connected) {
-                scheduleStatusPoll();
+                readNativeStatus(true);
             }
         }
     }
@@ -3114,6 +3162,13 @@ public final class P2pVpnService extends VpnService {
             listeners.add(listener);
             Snapshot current = snapshot;
             postIfActive(() -> listener.onSnapshot(current));
+            if (current.connected) {
+                worker.execute(() -> {
+                    if (listeners.contains(listener)) {
+                        readNativeStatus(true);
+                    }
+                });
+            }
         }
 
         void removeListener(Listener listener) {
@@ -3125,7 +3180,10 @@ public final class P2pVpnService extends VpnService {
         }
 
         void selectNetwork(String networkId) {
-            worker.execute(() -> P2pVpnService.this.selectNetwork(networkId));
+            worker.execute(() -> {
+                P2pVpnService.this.selectNetwork(networkId);
+                readNativeStatus(true);
+            });
         }
 
         void setNetworkEnabled(String networkId, boolean enabled) {
@@ -3173,8 +3231,12 @@ public final class P2pVpnService extends VpnService {
             worker.execute(P2pVpnService.this::rejectPairing);
         }
 
-        String createDiagnosticReport() {
-            return P2pVpnService.this.createDiagnosticReport();
+        void createDiagnosticReport(Consumer<String> complete) {
+            worker.execute(() -> {
+                readNativeStatus(true);
+                String report = P2pVpnService.this.createDiagnosticReport();
+                postIfActive(() -> complete.accept(report));
+            });
         }
     }
 
@@ -3439,8 +3501,9 @@ public final class P2pVpnService extends VpnService {
                                 "Native runtime status contains a duplicate network");
                     }
                 }
-                if (networks.size() != expectedNetworkIds.size()
-                        || !networks.keySet().containsAll(expectedNetworkIds)) {
+                boolean stoppedWithoutNetworks = "stopped".equals(phase) && networks.isEmpty();
+                if (!stoppedWithoutNetworks && (networks.size() != expectedNetworkIds.size()
+                        || !networks.keySet().containsAll(expectedNetworkIds))) {
                     throw new P2pVpnException(
                             "Native runtime status does not match the enabled networks");
                 }

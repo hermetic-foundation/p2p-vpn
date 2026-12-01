@@ -372,7 +372,7 @@ public final class ServiceLifecycleInstrumentation extends Instrumentation {
             connect();
             awaitNativeRunning();
             if ("true".equals(arguments.getString("health_poll"))) {
-                exerciseHealthPoll();
+                exerciseLifecycleNotifications();
             }
             if ("true".equals(arguments.getString("local_permission"))) {
                 exerciseLocalPermissionRecovery();
@@ -473,7 +473,7 @@ public final class ServiceLifecycleInstrumentation extends Instrumentation {
                 // API 35 lacks this permission: inject loss at the real service handler.
                 for (int event = 0; event < 3; event++) {
                     missing.invoke(service);
-                    ScheduledFuture<?> next = (ScheduledFuture<?>) serviceField(service, "statusFuture");
+                    ScheduledFuture<?> next = (ScheduledFuture<?>) serviceField(service, "vpnPolicyFuture");
                     require(next != null && !next.isDone(), "always-on permission loss stranded recovery");
                     require(Boolean.TRUE.equals(serviceField(service, "desiredConnected")), "permission loss erased always-on intent");
                     require(Boolean.FALSE.equals(serviceField(service, "connected")), "permission loss left runtime connected");
@@ -492,12 +492,12 @@ public final class ServiceLifecycleInstrumentation extends Instrumentation {
                 require(networks.equals(serviceField(service, "activeNetworkIds")), "permission recovery changed networks");
                 require(peer.equals(P2pVpnService.debugSnapshot().peerId), "permission recovery changed identity");
                 require(saved.equals(new ProfileStore(getTargetContext()).load()), "permission recovery changed stored profiles");
-                ScheduledFuture<?> poll = (ScheduledFuture<?>) serviceField(service, "statusFuture");
-                require(poll != null && !poll.isDone(), "permission recovery lost ordinary health polling");
+                require(serviceField(service, "vpnPolicyFuture") == null,
+                        "unexpected connected policy fallback on API 35");
                 mode.set(service, VpnMode.manual());
                 missing.invoke(service);
                 require(Boolean.FALSE.equals(serviceField(service, "desiredConnected")), "manual loss retained connection intent");
-                require(serviceField(service, "statusFuture") == null, "manual loss retained polling");
+                require(serviceField(service, "vpnPolicyFuture") == null, "manual loss retained polling");
                 return null;
             });
             connect();
@@ -508,7 +508,7 @@ public final class ServiceLifecycleInstrumentation extends Instrumentation {
         sendStatus(2, message("local_permission", "passed: one retry owner, automatic recovery, explicit manual recovery"));
     }
 
-    private void exerciseHealthPoll() throws Exception {
+    private void exerciseLifecycleNotifications() throws Exception {
         require(Build.VERSION.SDK_INT >= 33, "VPN manager events require API 33");
         P2pVpnService service = (P2pVpnService) serviceField(null, "debugInstance");
         await(() -> onWorker(() -> Boolean.TRUE.equals(serviceField(service, "connected"))
@@ -517,43 +517,27 @@ public final class ServiceLifecycleInstrumentation extends Instrumentation {
         Object generation = onWorker(() -> serviceField(service, "runtimeGeneration"));
         Object networks = onWorker(() -> serviceField(service, "activeNetworkIds"));
         String peer = P2pVpnService.debugSnapshot().peerId;
-        Method arm = P2pVpnService.class.getDeclaredMethod("scheduleStatusPoll");
-        arm.setAccessible(true);
-        for (int i = 0; i < 3; i++) {
-            ScheduledFuture<?> old = onWorker(() -> {
-                arm.invoke(service);
-                return (ScheduledFuture<?>) serviceField(service, "statusFuture");
-            });
-            onMain(() -> service.onStartCommand(new Intent(VpnManager.ACTION_VPN_MANAGER_EVENT)
-                    .addCategory(VpnManager.CATEGORY_EVENT_ALWAYS_ON_STATE_CHANGED), 0, 0));
-            onWorker(() -> {
-                ScheduledFuture<?> next = (ScheduledFuture<?>) serviceField(service, "statusFuture");
-                require(old.isCancelled(), "manager event did not retire its old poll");
-                require(next != null && next != old && !next.isDone(), "manager event lost health polling");
-                require(generation.equals(serviceField(service, "runtimeGeneration")), "manager event restarted runtime");
-                return null;
-            });
-        }
-        // No further callbacks or explicit poll scheduling may sustain this chain.
-        for (int i = 0; i < 3; i++) {
-            ScheduledFuture<?> poll = onWorker(() -> (ScheduledFuture<?>) serviceField(service, "statusFuture"));
-            require(poll != null, "missing recurring poll");
-            poll.get(5, TimeUnit.SECONDS);
-            onWorker(() -> {
-                ScheduledFuture<?> next = (ScheduledFuture<?>) serviceField(service, "statusFuture");
-                require(!poll.isCancelled() && next != null && next != poll && !next.isDone(), "poll did not recur");
-                require(generation.equals(serviceField(service, "runtimeGeneration")), "healthy polling restarted runtime");
-                return null;
-            });
-        }
+        Runnable retired = onWorker(() -> (Runnable) serviceField(service, "lifecycleListener"));
+        require(retired != null, "service did not register a lifecycle listener");
+        onMain(() -> service.onStartCommand(new Intent(VpnManager.ACTION_VPN_MANAGER_EVENT)
+                .addCategory(VpnManager.CATEGORY_EVENT_ALWAYS_ON_STATE_CHANGED), 0, 0));
+        onWorker(() -> {
+            require(serviceField(service, "vpnPolicyFuture") == null, "manager event armed a poll");
+            require(generation.equals(serviceField(service, "runtimeGeneration")), "manager event restarted runtime");
+            return null;
+        });
         DiagnosticEventBuffer events = (DiagnosticEventBuffer) serviceField(service, "diagnosticEvents");
+        long lastStatusRead = lastStatusRead(events);
+        require(lastStatusRead > 0, "no startup lifecycle notification was processed");
+        Thread.sleep(6_500);
+        require(lastStatusRead == lastStatusRead(events), "idle service queried native status");
         long previousSequence = events.snapshot().entries.stream().mapToLong(entry -> entry.sequence).max().orElse(0);
         onWorker(() -> {
             NativeResponse.objectValue(NativeBridge.nativeStop());
             require("stopped".equals(nativePhase()), "fault injection did not stop native runtime");
             require(Boolean.TRUE.equals(serviceField(service, "connected")), "fault changed Java connection state");
             require(Boolean.TRUE.equals(serviceField(service, "desiredConnected")), "connection intent was lost");
-            require(serviceField(service, "statusFuture") != null, "fault cancelled health polling");
+            require(serviceField(service, "vpnPolicyFuture") == null, "fault armed a status poll");
             return null;
         });
         await(() -> onWorker(() -> {
@@ -564,9 +548,9 @@ public final class ServiceLifecycleInstrumentation extends Instrumentation {
             require("Recovering native runtime".equals(serviceField(service, "reconnectDetail")), "wrong recovery trigger");
             ScheduledFuture<?> retry = (ScheduledFuture<?>) serviceField(service, "reconnectFuture");
             require(retry != null && !retry.isDone(), "health failure did not schedule recovery");
-            require(serviceField(service, "statusFuture") == null, "failed runtime kept polling");
+            require(serviceField(service, "vpnPolicyFuture") == null, "failed runtime armed a poll");
             return true;
-        }), 5, "health-poll failure detection");
+        }), 5, "event-driven runtime loss detection");
         awaitNativeRunning();
         await(() -> onWorker(() -> Boolean.TRUE.equals(serviceField(service, "connected"))
                 && Boolean.FALSE.equals(serviceField(service, "operationInProgress"))), 10, "service recovery");
@@ -576,19 +560,37 @@ public final class ServiceLifecycleInstrumentation extends Instrumentation {
             require(peer.equals(P2pVpnService.debugSnapshot().peerId), "recovery changed peer identity");
             require(serviceField(service, "reconnectFuture") == null, "recovery retained retry timer");
             require(Integer.valueOf(0).equals(serviceField(service, "reconnectAttempts")), "recovery retained backoff");
-            ScheduledFuture<?> poll = (ScheduledFuture<?>) serviceField(service, "statusFuture");
-            require(poll != null && !poll.isDone(), "recovery did not restore health polling");
+            require(serviceField(service, "vpnPolicyFuture") == null, "recovery armed a poll");
+            require(retired != serviceField(service, "lifecycleListener"), "recovery reused the old listener");
             return null;
         });
+        onWorker(() -> null);
+        long beforeStale = lastStatusRead(events);
+        retired.run();
+        onWorker(() -> null);
+        require(beforeStale == lastStatusRead(events), "retired lifecycle listener queried status");
         long failedSequence = events.snapshot().entries.stream()
                 .filter(entry -> entry.sequence > previousSequence && "runtime_health_failed".equals(entry.name))
                 .mapToLong(entry -> entry.sequence).findFirst().orElse(0);
         require(failedSequence > previousSequence, "missing native health failure evidence");
         require(events.snapshot().entries.stream().anyMatch(entry -> entry.sequence > failedSequence
                 && "runtime_stopped".equals(entry.name)), "missing health-triggered stop evidence");
+        org.json.JSONObject statusSnapshot =
+                NativeResponse.objectValue(NativeBridge.nativeStatus());
+        require("running".equals(statusSnapshot.getString("phase")),
+                "explicit status request did not observe the replacement");
+        require(statusSnapshot.getJSONArray("networks").getJSONObject(0).has("peer_snapshot"),
+                "explicit status request did not return fresh peer diagnostics");
         Bundle status = new Bundle();
-        status.putString("health_poll", "passed");
+        status.putString("lifecycle_notifications", "passed");
         sendStatus(0, status);
+    }
+
+    private static long lastStatusRead(DiagnosticEventBuffer events) {
+        return events.snapshot().entries.stream()
+                .filter(entry -> "native_lifecycle_snapshot_requested".equals(entry.name)
+                        || "native_diagnostic_snapshot_requested".equals(entry.name))
+                .mapToLong(entry -> entry.sequence).max().orElse(0);
     }
 
     private static Object serviceField(P2pVpnService service, String name) {
@@ -884,7 +886,7 @@ public final class ServiceLifecycleInstrumentation extends Instrumentation {
 
     private static String nativePhase() {
         try {
-            return NativeResponse.objectValue(NativeBridge.nativeStatus()).getString("phase");
+            return NativeResponse.objectValue(NativeBridge.nativeLifecycleStatus()).getString("phase");
         } catch (Exception error) {
             throw new AssertionError("native status failed", error);
         }
