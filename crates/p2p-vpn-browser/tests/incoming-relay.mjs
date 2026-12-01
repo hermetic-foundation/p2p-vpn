@@ -315,15 +315,20 @@ test('native and Chromium negotiate typed Demand only on a visible maintained in
       window.makeVpn = direct => BrowserVpn.with_relay(
         JSON.stringify(session.config), direct, session.relay_address,
       );
+      let waiting;
       window.startPump = vpn => {
         window.running = true;
         window.pollFailure = undefined;
         window.pump = (async () => {
-          while (window.running) await vpn.poll_foreground();
+          while (window.running) {
+            waiting = new AbortController();
+            await vpn.wait_foreground(waiting.signal, false);
+          }
         })().catch(error => { window.pollFailure = error.message; });
       };
       window.stopPump = async () => {
         window.running = false;
+        waiting?.abort();
         await window.pump;
       };
       window.setHidden = hidden => {
@@ -333,6 +338,7 @@ test('native and Chromium negotiate typed Demand only on a visible maintained in
           configurable: true, value: 'hidden',
         });
         else delete document.visibilityState;
+        waiting?.abort();
       };
       window.vpn = window.makeVpn(session.dial_address);
       const connected = JSON.parse(await window.vpn.connect());
@@ -428,6 +434,27 @@ test('the browser app receives from two nominated relay members and keeps the su
   const status = page.locator('#state');
   const waitStatus = text => status.filter({ hasText: new RegExp(`^${text}$`) }).waitFor();
   await waitStatus('Disconnected');
+  await page.evaluate(async () => {
+    const { BrowserVpn } = await import('/pkg/p2p_vpn_browser.js');
+    const wait = BrowserVpn.prototype.wait_foreground;
+    const observed = window.foregroundWaits = { starts: 0, stopped: 0, active: undefined };
+    BrowserVpn.prototype.wait_foreground = async function (signal, receive, timeout) {
+      observed.starts++;
+      observed.active = { since: performance.now(), deadline: timeout ?? null };
+      try {
+        return await wait.call(this, signal, receive, timeout);
+      } finally {
+        observed.active = undefined;
+        if (signal.aborted) observed.stopped++;
+      }
+    };
+    let visibility = 'visible';
+    Object.defineProperty(document, 'visibilityState', { get: () => visibility });
+    window.setFixtureVisibility = value => {
+      visibility = value;
+      document.dispatchEvent(new Event('visibilitychange'));
+    };
+  });
   const relay = fixture(t, P2P_VPN_RELAY_FIXTURE, ['192.0.2.1']);
   const entrance = await relay.next();
   const native = fixture(t, P2P_VPN_RECEIVER_FIXTURE, ['shared-incoming', entrance]);
@@ -463,6 +490,19 @@ test('the browser app receives from two nominated relay members and keeps the su
     assert.equal(await picker.isVisible(), false);
     assert.equal(await page.locator('#additional-incoming-peer').textContent(), session.additional_peer);
     assert.equal(await additional.textContent(), reportsBothMembers ? 'Waiting for peer' : 'Selected');
+    await page.waitForFunction(() => {
+      const { active } = window.foregroundWaits;
+      return active?.deadline === null && performance.now() - active.since > 350;
+    });
+    const beforeHide = await page.evaluate(() => {
+      window.setFixtureVisibility('hidden');
+      return window.foregroundWaits.starts;
+    });
+    await page.waitForFunction(() => !window.foregroundWaits.active && window.foregroundWaits.stopped > 0);
+    assert.equal(await page.evaluate(() => window.foregroundWaits.starts), beforeHide);
+    await page.evaluate(() => window.setFixtureVisibility('visible'));
+    await page.waitForFunction(previous => window.foregroundWaits.starts > previous
+      && window.foregroundWaits.active, beforeHide);
     native.child.stdin.write(`${reservation}\n`);
     await primary.filter({ hasText: /^Connected$/ }).waitFor();
     await received.filter({ hasText: /^1$/ }).waitFor();
@@ -475,15 +515,16 @@ test('the browser app receives from two nominated relay members and keeps the su
     native.child.stdin.write('close-first\n');
     assert.deepEqual(JSON.parse(await native.next()), { first_closed: true });
     // The relay need not propagate the dialer's graceful close promptly.
-    // Request the real browser-side close between foreground WASM calls if needed.
+    // Close the real browser connection on the next turn, after the current wait is canceled.
     await page.evaluate(async peer => {
       const { BrowserVpn } = await import('/pkg/p2p_vpn_browser.js');
-      const receive = BrowserVpn.prototype.receive_relay_packet;
-      BrowserVpn.prototype.receive_relay_packet = function (timeout) {
-        BrowserVpn.prototype.receive_relay_packet = receive;
+      const wait = BrowserVpn.prototype.wait_foreground;
+      BrowserVpn.prototype.wait_foreground = function (...args) {
+        BrowserVpn.prototype.wait_foreground = wait;
         this.test_close_incoming_member(peer);
-        return receive.call(this, timeout);
+        return wait.apply(this, args);
       };
+      window.dispatchEvent(new Event('online'));
     }, session.first_peer);
     await waitStatus(reportsBothMembers ? '1 member connected' : 'Listening on relay');
     assert.equal(await primary.textContent(), 'Waiting for peer');
@@ -495,8 +536,10 @@ test('the browser app receives from two nominated relay members and keeps the su
     assert.deepEqual(JSON.parse(await native.next()), { second_used_original_connection: true });
     await received.filter({ hasText: /^4$/ }).waitFor();
     assert.equal(relay.logs().match(/ReservationReqAccepted/g)?.length, 1, relay.logs());
+    await page.waitForFunction(() => !!window.foregroundWaits.active);
     await page.getByRole('button', { name: 'Disconnect', exact: true }).click();
     await waitStatus('Disconnected');
+    assert.equal(await page.evaluate(() => window.foregroundWaits.active), undefined);
     assert.equal(await page.locator('#additional-incoming').isVisible(), false);
   } catch (error) {
     throw new Error(`${error.message}\nNative members: ${native.logs()}\nRelay: ${relay.logs()}`, { cause: error });
@@ -651,15 +694,15 @@ for (const lanAvailable of [true, false]) {
       await status.filter({ hasText: /^Disconnected$/ }).waitFor();
       await page.evaluate(async () => {
         const { BrowserVpn } = await import('/pkg/p2p_vpn_browser.js');
-        const { set_preferred_member_endpoints: setPreferred, poll_foreground: poll } = BrowserVpn.prototype;
+        const { set_preferred_member_endpoints: setPreferred, wait_foreground: wait } = BrowserVpn.prototype;
         const observed = window.recoveryObservations = { preferred: [], polls: 0 };
         BrowserVpn.prototype.set_preferred_member_endpoints = function (generation, addresses) {
           observed.preferred.push(JSON.parse(addresses));
           return setPreferred.call(this, generation, addresses);
         };
-        BrowserVpn.prototype.poll_foreground = function () {
+        BrowserVpn.prototype.wait_foreground = function (...args) {
           observed.polls++;
-          return poll.call(this);
+          return wait.apply(this, args);
         };
         BrowserVpn.prototype.fetch_http = BrowserVpn.prototype.test_drive_transport_probe;
       });
@@ -690,13 +733,13 @@ for (const lanAvailable of [true, false]) {
         assert.deepEqual(companionReply.body, { addresses: [], source: null });
       }
 
+      const { polls } = await page.evaluate(() => window.recoveryObservations);
       const lateReply = page.waitForResponse(reply => {
         return reply.url() === url && !reply.request().postDataJSON().kademlia;
       });
       late.resolve(lan);
       assert.equal(await (await lateReply).finished(), null);
-      const { polls } = await page.evaluate(() => window.recoveryObservations);
-      await page.waitForFunction(count => window.recoveryObservations.polls >= count + 3, polls);
+      await page.waitForFunction(count => window.recoveryObservations.polls > count, polls);
       assert.deepEqual(await page.evaluate(() => window.recoveryObservations.preferred), []);
 
       await send.click();

@@ -57,9 +57,10 @@ let checkpointIssuedPeer;
 let enrollmentMode = 'config';
 let loaded = false;
 let busy = false;
+let pageSuspended = false;
 let foregroundPoll;
-let foregroundTimer;
-let nextLanRefresh = 0;
+let foregroundController;
+let preferredLanStarted = false;
 let lanRefresh;
 let preferredGeneration = 0;
 let preferredResult;
@@ -164,7 +165,7 @@ async function releaseLease(lease) {
 async function rememberLease(peer, id, address, incoming = false) {
   const previous = relayLeases.get(peer);
   if (id && previous?.id === id) return;
-  if (id) relayLeases.set(peer, { id, address, renewAt: 0, incoming });
+  if (id) relayLeases.set(peer, { id, address, renewAt: 0, incoming, checkAt: 0 });
   else relayLeases.delete(peer);
   await releaseLease(previous);
 }
@@ -189,9 +190,15 @@ async function refreshRelayLease(lease) {
 }
 
 window.addEventListener('pagehide', () => {
+  pageSuspended = true;
+  pauseForeground();
   stopRelayPublication();
   const peer = vpn ?? pendingApproval?.peer;
   if (peer) void releaseLease(relayLeases.get(peer));
+});
+window.addEventListener('pageshow', () => {
+  pageSuspended = false;
+  scheduleForeground();
 });
 
 async function replaceDiscoveredPaths(peer, { endpoints, relay, lease }) {
@@ -419,20 +426,29 @@ async function recoverPeer(peer, plan = discoveryPlan) {
 }
 
 function refreshPreferredLan(peer) {
-  if (!discoveryPlan || lanRefresh || performance.now() < nextLanRefresh
-      || typeof peer.set_preferred_member_endpoints !== 'function') return;
+  if (!discoveryPlan || typeof peer.set_preferred_member_endpoints !== 'function') return;
+  if (JSON.parse(peer.snapshot()).transport !== 'circuit-relay') {
+    preferredLanStarted = false;
+    return;
+  }
+  if (preferredLanStarted || lanRefresh) return;
   const plan = JSON.parse(discoveryPlan);
-  nextLanRefresh = performance.now() + 30_000;
-  if (!plan.lan || JSON.parse(peer.snapshot()).transport !== 'circuit-relay') return;
+  if (!plan.lan) return;
+  preferredLanStarted = true;
   const generation = ++preferredGeneration;
-  lanRefresh = lookupEndpoints(JSON.stringify({ ...plan, kademlia: false }), discoveryEndpoint, true)
+  const lookup = lookupEndpoints(JSON.stringify({ ...plan, kademlia: false }), discoveryEndpoint, true)
     .then(result => result.source === 'lan' ? result.endpoints : [])
     .catch(() => [])
     .then(endpoints => {
       if (peer === vpn && generation === preferredGeneration) {
         preferredResult = { peer, generation, endpoints, expires: performance.now() + 5_000 };
       }
-    }).finally(() => { lanRefresh = undefined; });
+    }).finally(() => {
+      if (lanRefresh !== lookup) return;
+      lanRefresh = undefined;
+      if (peer === vpn) wakeForeground();
+    });
+  lanRefresh = lookup;
 }
 
 function incomingStatus() {
@@ -474,12 +490,14 @@ function setIncomingChoices(configJson, session) {
   }
 }
 
-async function driveForeground(peer) {
+async function driveForeground(peer, signal) {
+  if (signal.aborted) return;
   const incomingLease = relayLeases.get(peer);
-  if (incomingLease?.incoming && performance.now() >= incomingLease.renewAt) {
-    incomingLease.renewAt = performance.now() + 1000;
+  if (incomingLease?.incoming && performance.now() >= incomingLease.checkAt) {
     await peer.check_checkpoint_ingress();
+    incomingLease.checkAt = performance.now() + 1000;
   }
+  if (signal.aborted) return;
   if (preferredResult?.peer === peer) {
     const { generation, endpoints, expires } = preferredResult;
     preferredResult = undefined;
@@ -487,19 +505,14 @@ async function driveForeground(peer) {
       JSON.stringify(performance.now() < expires ? endpoints : []));
   }
   refreshPreferredLan(peer);
-  if (reservedAddress && (additionalIncomingPeer || checkpointIssuedPeer)) {
-    await peer.receive_relay_packet(100);
-  } else {
-    await peer.poll_foreground();
-  }
+  let deadline = incomingLease?.incoming ? incomingLease.checkAt : Infinity;
   if (reservedAddress) {
     const currentAddress = peer.relay_reservation_address();
     if (!currentAddress) throw Error('The relay reservation is no longer available.');
     updateIncomingStatus(JSON.parse(peer.snapshot()));
     if (checkpointCode?.update(peer)) render(incomingStatus());
     const publication = relayPublication;
-    if (!busy && document.visibilityState === 'visible' && publication
-        && performance.now() >= publication.nextAttempt) {
+    if (publication && performance.now() >= publication.nextAttempt) {
       try {
         await publishReservation(peer, publication.controller.signal);
       } catch {
@@ -512,36 +525,78 @@ async function driveForeground(peer) {
         publication.nextAttempt = performance.now() + PUBLICATION_INTERVAL;
       }
     }
+    if (relayPublication) deadline = Math.min(deadline, relayPublication.nextAttempt);
   }
+  if (signal.aborted) return;
   const lease = relayLeases.get(peer);
   if (lease && !lease.incoming) {
     if (peer.can_release_discovery_relay?.()) {
       void rememberLease(peer);
-    } else if (performance.now() >= lease.renewAt) {
+    } else {
       const { transport, authorized } = JSON.parse(peer.snapshot());
-      if (transport === 'circuit-relay' && authorized) void refreshRelayLease(lease).catch(() => {});
+      if (transport === 'circuit-relay' && authorized && !lease.refreshing) {
+        if (performance.now() >= lease.renewAt) {
+          lease.refreshing = refreshRelayLease(lease).catch(() => {}).finally(() => {
+            lease.refreshing = undefined;
+            if (peer === vpn && relayLeases.get(peer) === lease) wakeForeground();
+          });
+        } else {
+          deadline = Math.min(deadline, lease.renewAt);
+        }
+      }
     }
   }
+  const timeout = Number.isFinite(deadline) ? Math.max(1, Math.ceil(deadline - performance.now())) : undefined;
+  await peer.wait_foreground(signal, Boolean(reservedAddress), timeout);
 }
 
-function scheduleForegroundPoll() {
-  clearTimeout(foregroundTimer);
-  if (!vpn || busy || foregroundPoll || document.visibilityState !== 'visible') return;
-  foregroundTimer = setTimeout(() => {
-    if (!vpn || busy || document.visibilityState !== 'visible') return;
-    const peer = vpn;
-    foregroundPoll = driveForeground(peer).catch(async e => {
-      if (busy || peer !== vpn) return;
+function pauseForeground() {
+  foregroundController?.abort();
+  return foregroundPoll;
+}
+
+function wakeForeground() {
+  pauseForeground();
+  scheduleForeground();
+}
+
+function backOffForegroundFailure(signal) {
+  if (signal.aborted) return;
+  return new Promise(resolve => {
+    const done = () => {
+      clearTimeout(retry);
+      signal.removeEventListener('abort', done);
+      resolve();
+    };
+    const retry = setTimeout(done, 250);
+    signal.addEventListener('abort', done, { once: true });
+  });
+}
+
+function scheduleForeground() {
+  if (!vpn || busy || pageSuspended || document.visibilityState !== 'visible') {
+    pauseForeground();
+    return;
+  }
+  if (foregroundPoll) return;
+  const peer = vpn;
+  const controller = new AbortController();
+  foregroundController = controller;
+  foregroundPoll = Promise.resolve().then(() => driveForeground(peer, controller.signal))
+    .catch(async e => {
+      if (controller.signal.aborted || busy || peer !== vpn) return;
       const session = JSON.parse(peer.snapshot());
       if (reservedAddress) {
         if (additionalIncomingPeer && peer.relay_reservation_address()) {
           updateIncomingStatus(session);
           setError(e.message);
+          await backOffForegroundFailure(controller.signal);
           return;
         }
         if (session.path_recovery_needed && peer.relay_reservation_address()) {
           incomingAuthorized = false;
           render('Waiting for peer');
+          await backOffForegroundFailure(controller.signal);
           return;
         }
         busy = true;
@@ -555,7 +610,10 @@ function scheduleForegroundPoll() {
         return;
       }
       // Admission errors are not path failures and must not start discovery.
-      if (!session.path_recovery_needed && session.authorized) return;
+      if (!session.path_recovery_needed && session.authorized) {
+        await backOffForegroundFailure(controller.signal);
+        return;
+      }
       busy = true;
       try {
         if (session.path_recovery_needed) {
@@ -574,19 +632,19 @@ function scheduleForegroundPoll() {
         render(vpn ? 'Connected' : 'Disconnected');
       }
     }).finally(() => {
+      foregroundController = undefined;
       foregroundPoll = undefined;
-      scheduleForegroundPoll();
+      scheduleForeground();
     });
-  }, 0);
 }
 
-document.addEventListener('visibilitychange', scheduleForegroundPoll);
+document.addEventListener('visibilitychange', wakeForeground);
 window.addEventListener('online', () => {
-  nextLanRefresh = 0;
+  preferredLanStarted = false;
   if (vpn) {
     preferredResult = { peer: vpn, generation: ++preferredGeneration, endpoints: [], expires: 0 };
   }
-  scheduleForegroundPoll();
+  wakeForeground();
 });
 pairVersion.addEventListener('change', () => render(state.textContent));
 address.addEventListener('input', () => render(state.textContent));
@@ -679,7 +737,7 @@ function render(status) {
   download.textContent = credentialExport ? 'Download credentials' : 'Download config';
   download.disabled = pendingApproval ? !!pendingApproval.saving : busy;
   renderCheckpointInviter();
-  scheduleForegroundPoll();
+  scheduleForeground();
 }
 
 function setError(message = '') {
@@ -695,8 +753,9 @@ function discardPeer() {
   vpn?.free();
   vpn = undefined;
   discoveryPlan = undefined;
+  lanRefresh = undefined;
   preferredResult = undefined;
-  nextLanRefresh = 0;
+  preferredLanStarted = false;
   exportedConfig = undefined;
   exportCheckpoint = false;
   reservedAddress = undefined;
@@ -776,7 +835,7 @@ async function runCheckpointCode(action) {
   setError();
   renderCheckpointInviter();
   try {
-    await foregroundPoll;
+    await pauseForeground();
     if (peer !== vpn) return;
     await action(peer, reservedAddress);
   } catch (e) {
@@ -801,7 +860,7 @@ checkpointInvite.addEventListener('click', async () => {
   clearCheckpointInvitation();
   renderCheckpointInviter();
   try {
-    await foregroundPoll;
+    await pauseForeground();
     checkpointInvitation = vpn.checkpoint_invitation();
     downloadJson(checkpointInvitation.offer_json(), 'p2p-vpn-checkpoint-invitation.json');
   } catch (e) {
@@ -851,7 +910,7 @@ byId('checkpoint-approval').addEventListener('submit', async event => {
   setError();
   render('Approving member');
   try {
-    await foregroundPoll;
+    await pauseForeground();
     // The WASM call consumes the invitation even if the approval is rejected.
     const invitation = checkpointInvitation;
     checkpointInvitation = undefined;
@@ -876,7 +935,7 @@ publishRelay.addEventListener('click', async () => {
   relayPublicationResult.hidden = true;
   render('Publishing relay address');
   try {
-    await foregroundPoll;
+    await pauseForeground();
     stopRelayPublication();
     const publication = { controller: new AbortController(), nextAttempt: Infinity };
     relayPublication = publication;
@@ -901,7 +960,7 @@ incomingMemberForm.addEventListener('submit', async event => {
   setError();
   render('Allowing member');
   try {
-    await foregroundPoll;
+    await pauseForeground();
     await vpn.allow_incoming_relay_member(peer);
     additionalIncomingPeer = peer;
     updateIncomingStatus(JSON.parse(vpn.snapshot()));
@@ -952,7 +1011,7 @@ byId('export-form').addEventListener('submit', async event => {
   const passphrase = exportPassphrase.value;
   exportPassphrase.value = '';
   try {
-    await foregroundPoll;
+    await pauseForeground();
     const encrypted = pending
       ? await pending.peer.export_pending_checkpoint_credentials(passphrase)
       : await vpn.export_checkpoint_credentials(passphrase);
@@ -1108,7 +1167,7 @@ disconnect.addEventListener('click', async () => {
   render('Disconnecting');
   stopRelayPublication();
   try {
-    await foregroundPoll;
+    await pauseForeground();
     await closePeer();
   } catch (e) {
     setError(e.message);
@@ -1129,7 +1188,7 @@ byId('request-form').addEventListener('submit', async event => {
   response.textContent = '';
   render('Requesting');
   try {
-    await foregroundPoll;
+    await pauseForeground();
     response.textContent = await vpn.fetch_http(
       byId('ip').value.trim(), byId('port').valueAsNumber, byId('path').value,
     );
