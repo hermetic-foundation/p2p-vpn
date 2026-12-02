@@ -81,16 +81,16 @@
         "nixpkgs": "nixpkgs_2"
       },
       "locked": {
-        "lastModified": 1796004065,
-        "narHash": "sha256-cwIhLbdfQlwqHzWSHEeBOfMqpU/HPscAh/+YJjx9e6E=",
+        "lastModified": 1796171315,
+        "narHash": "sha256-K/rlu2+NUwjm65GMlTYuGEooZppId6kLuVzKhhJeajk=",
         "ref": "refs/heads/main",
-        "rev": "5f2e07e6e151a55d962f49f83137e2e2e5c5ec5b",
-        "revCount": 1746,
+        "rev": "4f3ab2fd9129a2b27b2b4493318694cf7fdc5cf4",
+        "revCount": 1764,
         "type": "git",
         "url": "https://github.com/hermetic-foundation/libp2p-vpn.git"
       },
       "original": {
-        "rev": "5f2e07e6e151a55d962f49f83137e2e2e5c5ec5b",
+        "rev": "4f3ab2fd9129a2b27b2b4493318694cf7fdc5cf4",
         "type": "git",
         "url": "https://github.com/hermetic-foundation/libp2p-vpn.git"
       }
