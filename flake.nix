@@ -4,7 +4,7 @@
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
     flake-utils.url = "github:numtide/flake-utils";
-    sdk.url = "git+https://github.com/hermetic-foundation/libp2p-vpn.git?rev=137e4714f9666bcf13ae8b538037b9f545b4ab1a";
+    sdk.url = "git+https://github.com/hermetic-foundation/libp2p-vpn.git?rev=ae53ad79284a71329748002a6a1c266f91732219";
   };
 
   outputs =
