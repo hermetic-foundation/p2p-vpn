@@ -602,9 +602,12 @@ test('member recovery retries a network change for the same authorized peer', {
   assert.equal(await page.locator('#peer-id').textContent(), session.native_peer_id);
   assert.equal(JSON.parse(await native.next()).reauthenticated, true);
   assert.equal(requests.length, 3);
-  assert.equal(JSON.parse(requests[0].body).peer, session.native_peer_id);
-  assert.deepEqual(requests, [requests[0], requests[0], requests[0]]);
-  assert.equal(requests[0].origin, origin);
+  const initial = JSON.parse(requests[0].body);
+  assert.equal(initial.peer, session.native_peer_id);
+  assert.deepEqual([initial.lan, initial.kademlia], [true, true]);
+  assert.deepEqual(JSON.parse(requests[1].body), { ...initial, kademlia: false });
+  assert.deepEqual(requests[2], requests[1], 'reissue exactly the conflicted LAN action');
+  assert.ok(requests.every(request => request.origin === origin));
 });
 
 for (const lanAvailable of [true, false]) {
@@ -676,17 +679,18 @@ for (const lanAvailable of [true, false]) {
       await page.route(url, async route => {
         const query = route.request().postDataJSON();
         requests.push([query.peer, query.lan, query.kademlia]);
-        if (!query.kademlia) {
+        if (requests.length === 1) {
+          await route.fulfill({ json: circuit });
+        } else if (requests.length === 2 && !query.kademlia) {
+          // Hold the preferred-path refresh across loss, not the new round's LAN query.
           refreshStarted.resolve();
           await route.fulfill({ json: await late.promise });
-        } else if (requests.length === 1) {
-          await route.fulfill({ json: circuit });
-        } else {
-          // Run real companion LAN selection; substitute only the public
-          // side's old circuit result so this test does not use DHT.
-          const reply = await route.fetch({ postData: { ...query, kademlia: false } });
+        } else if (query.lan && !query.kademlia) {
+          const reply = await route.fetch();
           companionReply = { status: reply.status(), body: await reply.json() };
-          await route.fulfill(lanAvailable ? { response: reply } : { json: circuit });
+          await route.fulfill({ response: reply });
+        } else {
+          await route.fulfill({ json: { addresses: [] } });
         }
       });
       await page.goto(app[1]);
@@ -752,7 +756,7 @@ for (const lanAvailable of [true, false]) {
       assert.deepEqual(requests, [
         [session.native_peer_id, true, true],
         [session.native_peer_id, true, false],
-        [session.native_peer_id, true, true],
+        [session.native_peer_id, true, false],
       ]);
     } finally {
       late.resolve({ addresses: [] });

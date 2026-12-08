@@ -245,6 +245,13 @@ It keeps verified, signed membership records in browser site storage, so
 opening an old config does not undo a revocation. Use one tab per network
 and browser identity.
 
+If the last usable path closes, the app tries to restore it. When that
+search finds no route, **Waiting for traffic** means the app still has your
+session, but has no working path. It does not keep dialing while you wait.
+Sending a new request can reopen the search and send the request on the
+restored path. The app does not replay a request that may already have
+reached the remote service. Disconnect explicitly to release the session.
+
 Keep configs outside the served directory. Serve trusted artifacts over
 loopback locally or HTTPS when hosted. Do not enable test hooks for deployment.
 

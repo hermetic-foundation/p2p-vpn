@@ -8,6 +8,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { chromium } from 'playwright';
+import { checkLastPathRecovery } from './last-path-recovery.mjs';
 
 // Run in a disposable Linux user and network namespace with TUN access.
 const binary = process.env.P2P_VPN_BIN;
@@ -20,7 +21,8 @@ const control = join(directory, 'control.sock');
 const netLog = join(directory, 'chromium-netlog.json');
 const publicName = 'p2p-vpn-n1.example.com';
 const underlay = '192.0.2.1';
-const testDiscovery = process.env.P2P_VPN_TEST_DISCOVERY === '1';
+const recoveryOnly = process.argv.includes('--recovery');
+const testDiscovery = recoveryOnly || process.env.P2P_VPN_TEST_DISCOVERY === '1';
 const discoveryRequests = [];
 let discoverableAddress;
 const files = new Map([
@@ -40,9 +42,13 @@ const web = createServer(async (req, res) => {
         body += chunk;
         if (body.length > 8192) throw Error('discovery request exceeds test limit');
       }
-      discoveryRequests.push(JSON.parse(body));
+      const query = JSON.parse(body);
+      discoveryRequests.push(query);
       res.writeHead(200, { 'Content-Type': 'application/json' })
-        .end(JSON.stringify({ addresses: [discoverableAddress] }));
+        .end(JSON.stringify({
+          addresses: query.lan && discoverableAddress ? [discoverableAddress] : [],
+          source: query.lan ? 'lan' : 'public_dht',
+        }));
     } catch {
       res.writeHead(400).end();
     }
@@ -197,7 +203,33 @@ async function listen(server, host, port = 0) {
   return server.address().port;
 }
 
-try {
+async function startDaemon(nativeId) {
+  logs = '';
+  // Restart with the same signed records, not just the same key and hostname.
+  daemon = spawn(binary, ['up', '-c', nativeConfig, '--control-socket', control,
+    '--membership-state', join(directory, 'membership')], {
+    stdio: ['ignore', 'ignore', 'pipe'],
+  });
+  exited = once(daemon, 'close');
+  daemon.stderr.setEncoding('utf8').on('data', chunk => { logs = (logs + chunk).slice(-64 * 1024); });
+  const address = await waitFor('a WebRTC Direct dial address', () =>
+    /event=webrtc_listener_ready[^\n]* address=(\S+)/.exec(logs)?.[1],
+  );
+  assert.ok(address.includes('/webrtc-direct/certhash/'));
+  assert.ok(address.endsWith('/p2p/' + nativeId));
+  return address;
+}
+
+async function stopDaemon() {
+  if (!daemon || daemon.exitCode !== null || daemon.signalCode) return;
+  daemon.kill('SIGTERM');
+  if (!await Promise.race([exited, delay(5000, null, { ref: false })])) {
+    daemon.kill('SIGKILL');
+    await exited;
+  }
+}
+
+async function run() {
   const observerConfig = join(directory, 'observer.json');
   for (const output of [nativeConfig, browserConfig, observerConfig]) {
     cli('init-config', '--network', 'browser-app-test', '--interface', 'pvbrowser0', '--output', output);
@@ -232,16 +264,7 @@ try {
   const clientIpv6 = ipv6(clientStatus);
   assert.ok(nativeIpv6 && clientIpv6 && nativeIpv6 !== clientIpv6, 'expected two distinct overlay IPv6 routes');
 
-  daemon = spawn(binary, ['up', '-c', nativeConfig, '--control-socket', control], {
-    stdio: ['ignore', 'ignore', 'pipe'],
-  });
-  exited = once(daemon, 'exit');
-  daemon.stderr.setEncoding('utf8').on('data', chunk => { logs = (logs + chunk).slice(-64 * 1024); });
-  const address = await waitFor('a WebRTC Direct dial address', () =>
-    /event=webrtc_listener_ready[^\n]* address=(\S+)/.exec(logs)?.[1],
-  );
-  assert.ok(address.includes('/webrtc-direct/certhash/'));
-  assert.ok(address.endsWith('/p2p/' + nativeId));
+  const address = await startDaemon(nativeId);
   discoverableAddress = address;
 
   // Listening on the overlay, not on the browser HTTP origin or underlay.
@@ -291,6 +314,23 @@ try {
 
   const input = page.getByLabel('Peer config');
   const peerAddress = page.getByLabel(testDiscovery ? 'Peer ID or address' : 'Native peer address');
+  const checkRecovery = () => checkLastPathRecovery({
+    page, client, nativeId, nativeIp, port, discoveryRequests, serviceHits: () => listens,
+    nativeLogs: () => logs.slice(-3500),
+    losePath: async () => {
+      discoverableAddress = undefined;
+      await stopDaemon();
+    },
+    restorePath: async () => {
+      discoverableAddress = await startDaemon(nativeId);
+      assert.notEqual(discoverableAddress, address, 'recovery must discover a fresh address');
+    },
+  });
+  if (recoveryOnly) {
+    await checkRecovery();
+    assert.deepEqual(failures, []);
+    return;
+  }
   async function expectOverlayResponse(text) {
     await page.locator('#response:visible, #error:visible').first().waitFor();
     assert.equal(await page.locator('#error').isVisible(), false, await page.locator('#error').textContent());
@@ -361,12 +401,6 @@ try {
     { peer_id: nativeId, ipv4: [nativeIp], ipv6: [nativeIpv6] });
   assert.equal(listens, 3);
   assert.deepEqual(failures, []);
-  await browser.close();
-  browser = undefined;
-  const { events } = JSON.parse(await readFile(netLog, 'utf8'));
-  assert.ok(events.length, 'Chromium must capture network activity');
-  assert.ok(!events.some(event => JSON.stringify(event.params)?.includes(publicName)),
-    'unknown overlay name must not reach Chromium networking');
   if (testDiscovery) {
     assert.equal(discoveryRequests.length, 2);
     for (const request of discoveryRequests) {
@@ -376,20 +410,25 @@ try {
       assert.equal(request.network_name, 'browser-app-test');
     }
     console.log('PASS: address-free connect used scoped host discovery without sending the config or private key.');
+    await checkRecovery();
+    assert.deepEqual(failures, []);
   }
+  await browser.close();
+  browser = undefined;
+  const { events } = JSON.parse(await readFile(netLog, 'utf8'));
+  assert.ok(events.length, 'Chromium must capture network activity');
+  assert.ok(!events.some(event => JSON.stringify(event.params)?.includes(publicName)),
+    'unknown overlay name must not reach Chromium networking');
   console.log('PASS: browser app fetched segmented HTTP responses with browser MTUs of 1500 and 1200 against native MTU 1400.');
   console.log('PASS: named HTTP selected IPv4, literal IPv6 used IPv6, and no public-name lookup escaped.');
+}
+
+try {
+  await run();
 } finally {
   try {
     await browser?.close();
-    if (daemon && daemon.exitCode === null && !daemon.signalCode) {
-      daemon.kill('SIGTERM');
-      const result = await Promise.race([exited, delay(5000, null, { ref: false })]);
-      if (!result) {
-        daemon.kill('SIGKILL');
-        await exited;
-      }
-    }
+    await stopDaemon();
     service?.close();
     ipv6Service?.close();
     web.close();
