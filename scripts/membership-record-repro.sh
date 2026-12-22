@@ -133,6 +133,7 @@ verify_output="$(run_p2p membership-record-verify --input "$member_record" --net
 printf '%s\n' "$verify_output" >"$artifact_dir/membership-record-verify.txt"
 
 install_output="$(run_p2p membership-record-install \
+  --seed-history \
   --config "$issuer_config" \
   --record "$member_record" \
   --output "$issuer_installed_config" \

@@ -2777,6 +2777,7 @@
                   echo "  --force"
                   echo
                   echo "p2p-vpn membership-record-install \\"
+                  echo "  --seed-history \\"
                   printf "  --config %q \\\\\n" "$membership_config"
                   printf "  --record %q \\\\\n" "$membership_root_record"
                   printf "  --output %q \\\\\n" "$membership_installed_config"
@@ -3046,6 +3047,7 @@
                 --force
 
               p2p-vpn membership-record-install \
+                --seed-history \
                 --config "$membership_config" \
                 --record "$membership_root_record" \
                 --output "$membership_installed_config" \
