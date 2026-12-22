@@ -391,69 +391,13 @@
           '';
         };
         androidBatteryPython = pkgs.python3.withPackages (ps: [ ps.protobuf ]);
-        androidBatterySources = lib.fileset.toSource {
-          root = ./scripts;
-          fileset = lib.fileset.unions [
-            ./scripts/android-battery-decode.py
-            ./scripts/android-battery-decode.proto
-            ./scripts/android-cellular-compare.py
-            ./scripts/android-cellular-capture.py
-            ./scripts/android-battery-paired.py
-          ];
-        };
-        androidBatteryDecoder = pkgs.writeShellApplication {
-          name = "p2p-vpn-android-battery-decode";
-          runtimeInputs = [
-            androidBatteryPython
-            pkgs.protobuf
-          ];
-          text = ''
-            export PYTHONDONTWRITEBYTECODE=1
-            exec python3 ${androidBatterySources}/android-battery-decode.py "$@"
-          '';
-        };
-        androidBatteryDecoderTests =
-          pkgs.runCommand "p2p-vpn-android-battery-decode-tests"
-            {
-              nativeBuildInputs = [
-                androidBatteryPython
-                pkgs.protobuf
-              ];
-            }
-            ''
-              export PYTHONDONTWRITEBYTECODE=1
-              export P2P_VPN_BATTERY_DECODER=${androidBatterySources}/android-battery-decode.py
-              python3 ${./tests/android-battery-decode.py}
-              touch "$out"
-            '';
-        androidCellularCompare = pkgs.writeShellApplication {
-          name = "p2p-vpn-android-cellular-compare";
-          runtimeInputs = [
-            androidBatteryPython
-            pkgs.protobuf
-          ];
-          text = ''
-            export PYTHONDONTWRITEBYTECODE=1
-            exec python3 ${androidBatterySources}/android-cellular-compare.py "$@"
-          '';
-        };
-        androidCellularCompareTests =
-          pkgs.runCommand "p2p-vpn-android-cellular-compare-tests"
-            {
-              nativeBuildInputs = [
-                androidBatteryPython
-                pkgs.protobuf
-                pkgs.ruff
-              ];
-            }
-            ''
-              export PYTHONDONTWRITEBYTECODE=1
-              export P2P_VPN_CELLULAR_COMPARE=${androidBatterySources}/android-cellular-compare.py
-              ruff check ${androidBatterySources}/android-cellular-compare.py ${./tests/android-cellular-compare.py}
-              ruff format --check ${androidBatterySources}/android-cellular-compare.py ${./tests/android-cellular-compare.py}
-              python3 ${./tests/android-cellular-compare.py}
-              touch "$out"
-            '';
+        androidCaptureSources = pkgs.runCommand "p2p-vpn-android-capture-sources" { } ''
+          install -Dm644 ${./scripts/android-cellular-capture.py} "$out/android-cellular-capture.py"
+          install -m644 ${./scripts/android-battery-paired.py} "$out/android-battery-paired.py"
+          for file in android-battery-decode.py android-battery-decode.proto android-cellular-compare.py; do
+            install -m644 "${sdk.outPath}/scripts/$file" "$out/$file"
+          done
+        '';
         androidCellularCapture = pkgs.writeShellApplication {
           name = "p2p-vpn-android-cellular-capture";
           runtimeInputs = [
@@ -465,7 +409,7 @@
           ];
           text = ''
             export PYTHONDONTWRITEBYTECODE=1
-            exec python3 ${androidBatterySources}/android-cellular-capture.py "$@"
+            exec python3 ${androidCaptureSources}/android-cellular-capture.py "$@"
           '';
         };
         androidCellularCaptureTests =
@@ -479,9 +423,9 @@
             }
             ''
               export PYTHONDONTWRITEBYTECODE=1
-              export P2P_VPN_CELLULAR_CAPTURE=${androidBatterySources}/android-cellular-capture.py
-              ruff check ${androidBatterySources}/android-cellular-capture.py ${./tests/android-cellular-capture.py}
-              ruff format --check ${androidBatterySources}/android-cellular-capture.py ${./tests/android-cellular-capture.py}
+              export P2P_VPN_CELLULAR_CAPTURE=${androidCaptureSources}/android-cellular-capture.py
+              ruff check "$P2P_VPN_CELLULAR_CAPTURE" ${./tests/android-cellular-capture.py}
+              ruff format --check "$P2P_VPN_CELLULAR_CAPTURE" ${./tests/android-cellular-capture.py}
               python3 ${./tests/android-cellular-capture.py}
               touch "$out"
             '';
@@ -494,7 +438,7 @@
           ];
           text = ''
             export PYTHONDONTWRITEBYTECODE=1
-            exec python3 ${androidBatterySources}/android-battery-paired.py "$@"
+            exec python3 ${androidCaptureSources}/android-battery-paired.py "$@"
           '';
         };
         androidBatteryPairedTests =
@@ -504,7 +448,7 @@
             }
             ''
               export PYTHONDONTWRITEBYTECODE=1
-              export P2P_VPN_BATTERY_PAIRED=${androidBatterySources}/android-battery-paired.py
+              export P2P_VPN_BATTERY_PAIRED=${androidCaptureSources}/android-battery-paired.py
               python3 ${./tests/android-battery-paired.py}
               touch "$out"
             '';
@@ -5935,10 +5879,13 @@
           browser-sdk = sdkPackages.browser-sdk;
         }
         // lib.optionalAttrs androidSupported {
-          android-battery-decode = androidBatteryDecoder;
-          android-cellular-compare = androidCellularCompare;
-          android-cellular-capture = androidCellularCapture;
+          inherit (sdkPackages)
+            android-battery-decode
+            android-cellular-compare
+            android-e2e-fixture-demand-lifecycle-trial
+            ;
           android-battery-paired = androidBatteryPaired;
+          android-cellular-capture = androidCellularCapture;
           android-native = android.androidNative;
           android-native-arm64 = android.androidNativeArm64;
           android-native-x86_64 = android.androidNativeX86_64;
@@ -5952,7 +5899,6 @@
           android-e2e = androidE2eLauncher;
           android-e2e-runtime = androidE2eRuntime;
           android-e2e-fixture = androidE2eFixture;
-          android-e2e-fixture-demand-lifecycle-trial = sdkPackages.android-e2e-fixture-demand-lifecycle-trial;
           android-emulator = android.androidEmulator;
           android-sdk = android.androidSdk;
         }
@@ -6306,14 +6252,27 @@
               '';
         }
         // lib.optionalAttrs androidSupported {
-          android-battery-decode = androidBatteryDecoderTests;
-          android-cellular-compare = androidCellularCompareTests;
-          android-cellular-capture = androidCellularCaptureTests;
+          inherit (sdk.checks.${system})
+            android-battery-decode
+            android-cellular-compare
+            android-e2e-fixture
+            ;
           android-battery-paired = androidBatteryPairedTests;
+          android-cellular-capture = androidCellularCaptureTests;
           android = android.androidCheck;
+          android-cross-family-artifacts = pkgs.runCommand "p2p-vpn-android-cross-family-artifacts" { } ''
+            P2P_VPN_ANDROID_CROSS_FAMILY_SCRIPT=${./scripts/android-cross-family-relay.sh} \
+              bash ${./tests/android-cross-family-artifacts.sh}
+            touch "$out"
+          '';
           android-device-audit-structure = androidDeviceAuditStructure;
-          android-e2e-fixture = androidE2eFixture;
           android-e2e-structure = androidE2eStructure;
+          sdk-android-packaging = import ./tests/nixos/sdk-android-packaging.nix {
+            inherit pkgs sdkPackages;
+            appPackages = self.packages.${system};
+            appChecks = self.checks.${system};
+            sdkChecks = sdk.checks.${system};
+          };
         }
         // lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
           nixos-consumer-flake-eval = import ./tests/nixos/consumer-eval.nix {

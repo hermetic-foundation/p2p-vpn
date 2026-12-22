@@ -37,18 +37,10 @@ let
 
   jdk = androidPkgs.jdk17;
   gradle = androidPkgs.gradle_9.override { java = jdk; };
-  androidComposition = androidPkgs.androidenv.composeAndroidPackages {
-    platformVersions = [ platformVersion ];
-    buildToolsVersions = [ buildToolsVersion ];
-    includeNDK = true;
-    ndkVersions = [ ndkVersion ];
-    includeCmake = false;
-    includeEmulator = false;
-    includeSources = false;
-    includeSystemImages = false;
-  };
-  androidSdk = androidComposition.androidsdk;
-  platformTools = androidComposition.platform-tools;
+  androidSdk =
+    assert lib.assertMsg androidSdkLicenseAccepted
+      "Explicit Android SDK license acceptance is required.";
+    sdkPackages.android-sdk;
   androidHome = "${androidSdk}/libexec/android-sdk";
   androidNdkRoot = "${androidHome}/ndk/${ndkVersion}";
 
@@ -270,7 +262,6 @@ let
       androidSdk
       gradle
       jdk
-      platformTools
     ];
 
     ANDROID_HOME = androidHome;
@@ -507,7 +498,7 @@ let
 
   androidInstall = pkgs.writeShellApplication {
     name = "p2p-vpn-android-install";
-    runtimeInputs = lib.optional androidProjectPresent platformTools;
+    runtimeInputs = lib.optional androidProjectPresent androidSdk;
     text =
       if androidProjectPresent then
         ''

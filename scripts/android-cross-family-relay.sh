@@ -74,12 +74,31 @@ role="$1"
 app="$2"
 test_apk="$3"
 launcher="$4"
-vpn="$(realpath "$5")"
+vpn="$5"
+adb_command="${P2P_VPN_ADB:-adb}"
+if [[ ! -f "$app" || ! -r "$app" ]]; then
+  printf 'App APK is not a readable file: %s\n' "$app" >&2
+  exit 2
+fi
+if [[ ! -f "$test_apk" || ! -r "$test_apk" ]]; then
+  printf 'Instrumentation APK is not a readable file: %s\n' "$test_apk" >&2
+  exit 2
+fi
+if [[ ! -f "$launcher" || ! -x "$launcher" ]]; then
+  printf 'Emulator launcher is not executable: %s\n' "$launcher" >&2
+  exit 2
+fi
+if [[ ! -f "$vpn" || ! -x "$vpn" ]]; then
+  printf 'p2p-vpn CLI is not executable: %s\n' "$vpn" >&2
+  exit 2
+fi
+launcher="$(realpath "$launcher")"
+vpn="$(realpath "$vpn")"
 script="$(realpath "$0")"
-for command in adb ip jq nsenter python3 ss timeout unshare; do
+for command in "$adb_command" ip jq nsenter python3 ss timeout unshare; do
   command -v "$command" >/dev/null || { echo "Missing fixture dependency: $command" >&2; exit 2; }
 done
-devices="$(adb devices -l)"
+devices="$("$adb_command" devices -l)"
 if grep -q '^emulator-' <<<"$devices"; then
   echo "Stop existing emulators before running this isolated fixture" >&2
   exit 2
@@ -186,7 +205,7 @@ children+=("$!")
 wait_file "$work/ready" "$!" 180
 read -r serial <"$work/ready" || [[ -n "$serial" ]]
 [[ "$serial" =~ ^emulator-[0-9]+$ ]]
-ad() { timeout 30 adb -s "$serial" "$@"; }
+ad() { timeout 30 "$adb_command" -s "$serial" "$@"; }
 rpc() {
   local command="$1"
   shift
