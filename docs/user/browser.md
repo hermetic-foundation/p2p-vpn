@@ -459,9 +459,11 @@ It does not load an existing VPN configuration or contact public bootstrap peers
 Automated Chromium qualification, in another terminal:
 
 ```powershell
-Set-Location crates/p2p-vpn-browser
-npm ci
-npm run test:e2e
+. .\scripts\sdk-source.ps1
+$sdk = Get-PinnedSdkSource -Repo $PWD.Path
+npm ci --prefix crates/p2p-vpn-browser
+$env:NODE_PATH = Join-Path $PWD 'crates\p2p-vpn-browser\node_modules'
+node (Join-Path $sdk 'crates\p2p-vpn-browser\tests\e2e.mjs')
 ```
 
 The test uses an installed Chrome browser, sends a unique HTTP request through

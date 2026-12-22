@@ -14,9 +14,11 @@ artifacts=(
     p2p_vpn_browser.d.ts
     p2p_vpn_browser_bg.wasm
     p2p_vpn_browser_bg.wasm.d.ts
+    browser-client.mjs
+    browser-client.d.ts
 )
 for file in "${artifacts[@]}"; do
-    if [[ ! -s $sdk/$file ]]; then
+    if [[ ! -f $sdk/$file || ! -s $sdk/$file ]]; then
         printf 'Missing browser SDK artifact: %s\n' "$sdk/$file" >&2
         exit 1
     fi

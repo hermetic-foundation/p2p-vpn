@@ -90,7 +90,8 @@ exchange and the normal forwarding checks. Closing the connection clears the
 transfer proof. A change to the installed checkpoint boundary withdraws this
 initial issuance slot; the incumbent's sync path remains separate.
 
-`tests/checkpoint-inviter-live.mjs` runs a Chromium issuer and two native
+The pinned SDK's `crates/p2p-vpn-browser/tests/checkpoint-inviter-live.mjs`
+runs a Chromium issuer and two native
 members through a real relay in an isolated network namespace. It checks
 durable admission before artifact release, delivery of the signed mutation to
 the incumbent, denial of packets before transfer despite a matching capability
@@ -104,7 +105,8 @@ the joiner's durable transition out of pending enrollment. Build the native
 `checkpoint_inviter_native` example and
 `browser-relay-fixture` with `p2p-vpn-browser`; pass their paths in
 `P2P_VPN_CHECKPOINT_INVITER_NATIVE` and `P2P_VPN_RELAY_FIXTURE`. Set
-`P2P_VPN_PAIRING_PKG` to the production WASM bundle and
+`P2P_VPN_PAIRING_PKG` to the production WASM bundle,
+`P2P_VPN_APP_ASSETS` to the built app web directory, and
 `P2P_VPN_TEST_NETNS="$(readlink /proc/self/ns/net)"` in the parent shell before
 running the test under the isolated Linux gate's `unshare` flags.
 

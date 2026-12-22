@@ -62,8 +62,10 @@ endpoints, missing source-rejection counters and incomplete cleanup.
 The native fixture passes `cargo check --locked -j 2 -p p2p-vpn-browser --bin browser-fixture`.
 The evidence gate and portable HTTP server pass 11 Node tests:
 
-```powershell
-node --test crates/p2p-vpn-browser/tests/verify-lan-report.test.mjs crates/p2p-vpn-browser/tests/lan-client.test.mjs
+```sh
+sdk=$(nix flake archive --no-write-lock-file --json | jq -er .inputs.sdk.path)
+tests="$sdk/crates/p2p-vpn-browser/tests"
+node --test "$tests/verify-lan-report.test.mjs" "$tests/lan-client.test.mjs"
 ```
 
 Local runtime validation completed on November 13, 2026 (the evidence paths use

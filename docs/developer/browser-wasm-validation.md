@@ -88,15 +88,18 @@ No public pairing providers are used.
 bash scripts/build-browser.sh
 cargo build --locked --features webrtc
 npm ci --prefix crates/p2p-vpn-browser
+sdk=$(nix flake archive --no-write-lock-file --json | jq -er .inputs.sdk.path)
+export NODE_PATH="$PWD/crates/p2p-vpn-browser/node_modules"
 export P2P_VPN_BIN="$(realpath target/debug/p2p-vpn)"
 export P2P_VPN_PAIRING_PKG="$(realpath crates/p2p-vpn-browser/web/pkg)"
+export P2P_VPN_APP_ASSETS="$(realpath crates/p2p-vpn-browser/web)"
 unshare --user --map-root-user --mount --net --pid --fork --kill-child=SIGKILL --mount-proc -- sh -ec '
   ip link set lo up
   ip link add pv-pairing type dummy
   ip address add 192.0.2.1/24 dev pv-pairing
   ip link set pv-pairing up
-  node --test crates/p2p-vpn-browser/tests/pairing-joiner.mjs
-'
+  node --test "$1"
+' sh "$sdk/crates/p2p-vpn-browser/tests/pairing-joiner.mjs"
 ```
 
 ## Earlier Windows Qualification

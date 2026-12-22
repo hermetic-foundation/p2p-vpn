@@ -14,7 +14,13 @@ try {
 $sdkPkg = Join-Path $sdk 'crates\p2p-vpn-browser\web\pkg'
 $appPkg = Join-Path $repo 'crates\p2p-vpn-browser\web\pkg'
 New-Item -ItemType Directory -Path $appPkg -Force | Out-Null
-foreach ($file in @('p2p_vpn_browser.js', 'p2p_vpn_browser.d.ts', 'p2p_vpn_browser_bg.wasm', 'p2p_vpn_browser_bg.wasm.d.ts')) {
+$artifacts = @('p2p_vpn_browser.js', 'p2p_vpn_browser.d.ts', 'p2p_vpn_browser_bg.wasm',
+    'p2p_vpn_browser_bg.wasm.d.ts', 'browser-client.mjs', 'browser-client.d.ts')
+foreach ($file in $artifacts) {
+    $source = Get-Item -LiteralPath (Join-Path $sdkPkg $file)
+    if ($source.PSIsContainer -or $source.Length -eq 0) { throw "Invalid browser SDK artifact: $file" }
+}
+foreach ($file in $artifacts) {
     Copy-Item -LiteralPath (Join-Path $sdkPkg $file) -Destination $appPkg
 }
 Copy-Item -LiteralPath (Join-Path $repo 'assets\p2p-vpn-logo.svg') -Destination (Join-Path $appPkg 'logo.svg')

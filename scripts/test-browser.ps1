@@ -5,6 +5,7 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $repo = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
+. (Join-Path $PSScriptRoot 'sdk-source.ps1')
 $principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
 if (!$principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
     throw 'The browser/TUN qualification fixture requires an elevated PowerShell.'
@@ -38,11 +39,12 @@ $udpFirewallRule = $null
 $createdFirewallRules = @()
 $evidence = $null
 $completed = $false
-$environmentNames = @('P2P_VPN_BROWSER_URL','P2P_VPN_BROWSER_REPORT','P2P_VPN_BROWSER_SCREENSHOT','P2P_VPN_BROWSER_KEEP_FIXTURE')
+$environmentNames = @('P2P_VPN_BROWSER_URL','P2P_VPN_BROWSER_REPORT','P2P_VPN_BROWSER_SCREENSHOT','P2P_VPN_BROWSER_KEEP_FIXTURE','NODE_PATH')
 $previousEnvironment = @{}
 foreach ($name in $environmentNames) { $previousEnvironment[$name] = [Environment]::GetEnvironmentVariable($name, 'Process') }
 try {
     if (!$SkipBuild) { & (Join-Path $PSScriptRoot 'build-browser.ps1') -TestHooks -NativeFixture }
+    $sdkTests = Join-Path (Get-PinnedSdkSource -Repo $repo) 'crates\p2p-vpn-browser\tests'
     foreach ($ip in @('10.203.0.1','10.203.0.2')) {
         if (Get-NetIPAddress -IPAddress $ip -ErrorAction SilentlyContinue) { throw "Test overlay address $ip is already in use." }
     }
@@ -137,10 +139,12 @@ try {
     } else {
         $env:P2P_VPN_BROWSER_URL = "http://127.0.0.1:$Port"
         $env:P2P_VPN_BROWSER_KEEP_FIXTURE = '0'
-        Push-Location (Join-Path $repo 'crates\p2p-vpn-browser')
+        $browser = Join-Path $repo 'crates\p2p-vpn-browser'
+        Push-Location $browser
         try {
             Invoke-Checked -Executable npm.cmd -Arguments @('ci', '--no-audit', '--no-fund')
-            Invoke-Checked -Executable node -Arguments @('tests/e2e.mjs')
+            $env:NODE_PATH = Join-Path $browser 'node_modules'
+            Invoke-Checked -Executable node -Arguments @((Join-Path $sdkTests 'e2e.mjs'))
         } finally { Pop-Location }
     }
     if (!$fixture.WaitForExit(15000)) { throw "Fixture PID $($fixture.Id) did not shut down within 15 seconds." }
@@ -169,7 +173,7 @@ try {
     if ($Lan) { $report | Add-Member -NotePropertyName test_udp_firewall_rule_removed -NotePropertyValue $true }
     $report | ConvertTo-Json -Depth 20 | Set-Content -LiteralPath $env:P2P_VPN_BROWSER_REPORT -Encoding UTF8
     if ($Lan) {
-        Invoke-Checked -Executable node -Arguments @('crates/p2p-vpn-browser/tests/verify-lan-report.mjs', $metadataPath, $env:P2P_VPN_BROWSER_REPORT, $stdout, $stderr)
+        Invoke-Checked -Executable node -Arguments @((Join-Path $sdkTests 'verify-lan-report.mjs'), $metadataPath, $env:P2P_VPN_BROWSER_REPORT, $stdout, $stderr)
     } elseif (!$report.passed) { throw 'Browser report did not pass.' }
     $verdict = if ($Lan) { $metadata.scope } else { 'same-host' }
     $completed = $true

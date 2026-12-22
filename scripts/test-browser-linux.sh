@@ -64,6 +64,7 @@ export P2P_VPN_BIN="$target/debug/p2p-vpn"
 export P2P_VPN_RECEIVER_FIXTURE="$sdk_target/debug/browser-receiver-fixture"
 export P2P_VPN_RELAY_FIXTURE="$sdk_target/debug/browser-relay-fixture"
 export P2P_VPN_PAIRING_PKG="$PWD/$browser/web/pkg"
+export P2P_VPN_APP_ASSETS="$PWD/$browser/web"
 export P2P_VPN_RECEIVER_PKG="$scratch/hooks"
 export P2P_VPN_RELAY_PKG="$scratch/hooks"
 P2P_VPN_TEST_NETNS=$(readlink /proc/self/ns/net)
@@ -83,6 +84,9 @@ isolated_underlay() {
         exec "$@"
     ' bash "$@"
 }
+
+P2P_VPN_BROWSER_SDK_DIR="$P2P_VPN_PAIRING_PKG" \
+    isolated_underlay node --test "$sdk_tests/sdk-artifact.mjs"
 
 if runs host; then
     isolation_budget=360s isolated node --test "$browser/tests/host-app.mjs"
@@ -111,14 +115,17 @@ if runs relay; then
             select(.reason == "compiler-artifact" and .target.name == "browser_public_pairing_seed")
             | .executable // empty
         ')
-    P2P_VPN_PAIRING_SEED="$pairing_seed" P2P_VPN_APP_ASSETS="$PWD/$browser/web" \
+    P2P_VPN_PAIRING_SEED="$pairing_seed" \
+        isolated node --test "$sdk_tests/pairing-relay-companion.mjs"
+    P2P_VPN_PAIRING_SEED="$pairing_seed" \
         isolated node --test "$browser/tests/pairing-relay-companion.mjs"
     for scenario in 'production Chromium' 'checkpoint-paired Chromium' 'legacy Chromium'; do
-        P2P_VPN_PAIRING_SEED="$pairing_seed" P2P_VPN_APP_ASSETS="$PWD/$browser/web" \
+        P2P_VPN_PAIRING_SEED="$pairing_seed" \
             isolated node --test --test-name-pattern="$scenario" "$sdk_tests/preferred-interface-handoff.mjs"
     done
 fi
 if runs wire; then
+    node --test "$sdk_tests/verify-lan-report.test.mjs" "$sdk_tests/lan-client.test.mjs"
     for scenario in receiver relay checkpoint-transfer; do
         isolated_underlay node --test --test-concurrency=1 "$sdk_tests/$scenario.mjs"
     done
@@ -128,7 +135,7 @@ if runs host; then
     P2P_VPN_TEST_DISCOVERY=1 isolated_underlay node "$browser/tests/native-app.mjs"
 fi
 if runs enrollment; then
-    isolation_budget=360s isolated_underlay node --test "$browser/tests/pairing-joiner.mjs"
+    isolation_budget=360s isolated_underlay node --test "$sdk_tests/pairing-joiner.mjs"
     isolated_underlay node --test --test-concurrency=1 "$sdk_tests/file-inviter.mjs" \
         "$browser/tests/file-inviter-ui.mjs"
     isolated_underlay node --test --test-concurrency=1 "$sdk_tests/code-inviter.mjs" \
@@ -141,5 +148,5 @@ if runs enrollment; then
         isolated_underlay node --test "$sdk_tests/checkpoint-inviter.mjs"
     P2P_VPN_CHECKPOINT_INVITER_NATIVE="$sdk_target/debug/examples/checkpoint_inviter_native" \
         P2P_VPN_CHECKPOINT_RETRY_PKG="$scratch/hooks" \
-        isolated node --test "$browser/tests/checkpoint-inviter-live.mjs"
+        isolated node --test "$sdk_tests/checkpoint-inviter-live.mjs"
 fi
