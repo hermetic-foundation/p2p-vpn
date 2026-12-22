@@ -3587,7 +3587,10 @@ fn pair_inspect(args: &PairInspectArgs) -> Result<(), String> {
             "no"
         }
     );
-    println!("inviter address hints: {}", discovery.inviter_addresses.len());
+    println!(
+        "inviter address hints: {}",
+        discovery.inviter_addresses.len()
+    );
     for address in &discovery.inviter_addresses {
         println!("inviter address: {address}");
     }
@@ -4593,7 +4596,11 @@ fn report_pairing_accept(event: PairingAcceptEvent<'_>) {
             eprintln!("pairing request failed, retrying: {error}");
         }
         PairingAcceptEvent::DialError(error) => eprintln!("pairing dial error: {error}"),
-        PairingAcceptEvent::DialStartFailure { source, address, error } => {
+        PairingAcceptEvent::DialStartFailure {
+            source,
+            address,
+            error,
+        } => {
             eprintln!("pairing dial start failed: source={source} address={address} error={error}");
         }
     }
@@ -14352,7 +14359,6 @@ mod tests {
         assert_eq!(explicit.network.vpn_ip.as_deref(), Some("10.42.0.2"));
     }
 
-
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn live_pair_accept_reports_diagnostics_on_timeout() {
         let inviter_identity = NodeIdentity::generate_ed25519().expect("inviter identity");
@@ -14414,7 +14420,8 @@ mod tests {
         let p2p_vpn::runtime::pairing_accept::PairingAcceptError::Timeout {
             timeout,
             ref diagnostics,
-        } = error else {
+        } = error
+        else {
             panic!("expected typed timeout, got {error:?}");
         };
         assert_eq!(timeout, Duration::from_secs(1));
@@ -14810,9 +14817,11 @@ mod tests {
         if matches!(case, PairingBootstrapCase::InvalidResponse) {
             assert!(matches!(
                 response,
-                Err(p2p_vpn::runtime::pairing_accept::PairingAcceptError::Response(
-                    PairingError::InvalidSignature
-                ))
+                Err(
+                    p2p_vpn::runtime::pairing_accept::PairingAcceptError::Response(
+                        PairingError::InvalidSignature
+                    )
+                )
             ));
             return;
         }
