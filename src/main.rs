@@ -2,8 +2,7 @@
 use std::os::unix::fs::PermissionsExt as _;
 use std::{
     collections::{BTreeSet, HashSet},
-    fs,
-    io,
+    fs, io,
     net::{IpAddr, SocketAddr, UdpSocket},
     path::{Path, PathBuf},
     str::FromStr,
@@ -64,9 +63,9 @@ use p2p_vpn::{
             PairRpcOperationStatus, PairRpcOutcome, PairRpcPhase, PairRpcQueryError,
             PairRpcRejectionReason, PairRpcRequest, PairRpcRequestEnvelope,
             PairRpcResponseEnvelope, PairRpcResult, PairRpcRole, PairRpcRoute,
-            PairRpcSignedMembershipRecord, query_dns_list, query_dns_resolve, query_dns_status,
-            query_membership_migration, query_membership_resign, query_membership_revoke,
-            query_network_peers, query_pair_rpc,
+            PairRpcSignedMembershipRecord, RuntimeHealth, query_dns_list, query_dns_resolve,
+            query_dns_status, query_membership_migration, query_membership_resign,
+            query_membership_revoke, query_network_peers, query_pair_rpc,
         },
         dns::{DnsLookupType, DnsRuntime, MAX_DNS_CONTROL_LIST_LIMIT},
         forward::session_id_for_peer,
@@ -9308,23 +9307,6 @@ struct DaemonHealthOptions {
     requirements: DaemonHealthRequirements,
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-struct DaemonHealthSnapshot {
-    daemon_running: bool,
-    configured_peers: Option<usize>,
-    validated_peers: Option<usize>,
-    peers_with_supported_path: Option<usize>,
-    packet_plane_listeners: Option<usize>,
-    packet_plane_sessions: Option<usize>,
-    packet_plane_quic_listeners: Option<usize>,
-    packet_plane_quic_sessions: Option<usize>,
-    observed_packet_plane_udp_endpoint_candidates: Option<usize>,
-    observed_packet_plane_quic_endpoint_candidates: Option<usize>,
-    relay_infrastructure_peers: Option<usize>,
-    auto_relay_current_candidates: Option<usize>,
-    auto_relay_active_reservations: Option<usize>,
-}
-
 #[derive(Debug, Eq, PartialEq)]
 struct DaemonHealthVerdict {
     ready: bool,
@@ -9370,9 +9352,9 @@ async fn wait_for_daemon_health(
 ) -> Result<DaemonHealthVerdict, String> {
     let deadline = Instant::now() + options.wait;
     loop {
-        match p2p_vpn::runtime::control_socket::query_state(socket, query_timeout).await {
-            Ok(lines) => {
-                let verdict = daemon_health_verdict(&lines, options.requirements);
+        match p2p_vpn::runtime::control_socket::query_health(socket, query_timeout).await {
+            Ok(snapshot) => {
+                let verdict = daemon_health_verdict(&snapshot, options.requirements);
                 if verdict.ready || Instant::now() >= deadline {
                     return Ok(verdict);
                 }
@@ -9394,10 +9376,9 @@ fn daemon_health_poll_interval(wait: Duration) -> Duration {
 }
 
 fn daemon_health_verdict(
-    lines: &[String],
+    snapshot: &RuntimeHealth,
     requirements: DaemonHealthRequirements,
 ) -> DaemonHealthVerdict {
-    let snapshot = parse_daemon_health_snapshot(lines);
     let mut checks = vec![DaemonHealthCheck {
         name: "daemon_running",
         ok: snapshot.daemon_running,
@@ -9508,58 +9489,6 @@ fn count_check(name: &'static str, value: Option<usize>, label: &'static str) ->
             |count| format!("{label} {count}"),
         ),
     }
-}
-
-fn parse_daemon_health_snapshot(lines: &[String]) -> DaemonHealthSnapshot {
-    let mut snapshot = DaemonHealthSnapshot::default();
-    for line in lines {
-        if line == "daemon state: running" {
-            snapshot.daemon_running = true;
-        } else if let Some(value) = parse_colon_count(line, "configured peers") {
-            snapshot.configured_peers = Some(value);
-        } else if let Some(value) = parse_colon_count(line, "validated peers") {
-            snapshot.validated_peers = Some(value);
-        } else if let Some(value) = parse_metric_count(line, "peers_with_supported_path") {
-            snapshot.peers_with_supported_path = Some(value);
-        } else if let Some(value) = parse_metric_count(line, "packet_plane_listeners") {
-            snapshot.packet_plane_listeners = Some(value);
-        } else if let Some(value) = parse_metric_count(line, "packet_plane_sessions") {
-            snapshot.packet_plane_sessions = Some(value);
-        } else if let Some(value) = parse_metric_count(line, "packet_plane_quic_listeners") {
-            snapshot.packet_plane_quic_listeners = Some(value);
-        } else if let Some(value) = parse_metric_count(line, "packet_plane_quic_sessions") {
-            snapshot.packet_plane_quic_sessions = Some(value);
-        } else if let Some(value) =
-            parse_metric_count(line, "observed_packet_plane_udp_endpoint_candidates")
-        {
-            snapshot.observed_packet_plane_udp_endpoint_candidates = Some(value);
-        } else if let Some(value) =
-            parse_metric_count(line, "observed_packet_plane_quic_endpoint_candidates")
-        {
-            snapshot.observed_packet_plane_quic_endpoint_candidates = Some(value);
-        } else if let Some(value) = parse_metric_count(line, "relay_infrastructure_peers") {
-            snapshot.relay_infrastructure_peers = Some(value);
-        } else if let Some(value) = parse_metric_count(line, "auto_relay_current_candidates") {
-            snapshot.auto_relay_current_candidates = Some(value);
-        } else if let Some(value) = parse_metric_count(line, "auto_relay_active_reservations") {
-            snapshot.auto_relay_active_reservations = Some(value);
-        }
-    }
-    snapshot
-}
-
-fn parse_colon_count(line: &str, label: &str) -> Option<usize> {
-    let (actual_label, value) = line.split_once(": ")?;
-    (actual_label == label)
-        .then_some(value)
-        .and_then(|value| value.parse().ok())
-}
-
-fn parse_metric_count(line: &str, metric: &str) -> Option<usize> {
-    let (actual_metric, value) = line.split_once(' ')?;
-    (actual_metric == metric)
-        .then_some(value)
-        .and_then(|value| value.parse().ok())
 }
 
 fn print_daemon_health_verdict(verdict: &DaemonHealthVerdict) -> Result<(), String> {
@@ -12400,14 +12329,14 @@ mod tests {
 
     #[test]
     fn daemon_health_defaults_to_running_daemon_check() {
-        let lines = vec![
-            "daemon state: running".to_owned(),
-            "configured peers: 0".to_owned(),
-            "validated peers: 0".to_owned(),
-            "peers_with_supported_path 0".to_owned(),
-        ];
-
-        let verdict = daemon_health_verdict(&lines, DaemonHealthRequirements::default());
+        let snapshot = RuntimeHealth {
+            daemon_running: true,
+            configured_peers: Some(0),
+            validated_peers: Some(0),
+            peers_with_supported_path: Some(0),
+            ..RuntimeHealth::default()
+        };
+        let verdict = daemon_health_verdict(&snapshot, DaemonHealthRequirements::default());
 
         assert!(verdict.ready);
         assert_eq!(verdict.checks.len(), 1);
@@ -12459,24 +12388,23 @@ mod tests {
 
     #[test]
     fn daemon_health_reports_failed_requirements() {
-        let lines = vec![
-            "daemon state: running".to_owned(),
-            "configured peers: 1".to_owned(),
-            "validated peers: 0".to_owned(),
-            "peers_with_supported_path 0".to_owned(),
-            "packet_plane_listeners 1".to_owned(),
-            "packet_plane_sessions 0".to_owned(),
-            "packet_plane_quic_listeners 0".to_owned(),
-            "packet_plane_quic_sessions 0".to_owned(),
-            "observed_packet_plane_udp_endpoint_candidates 0".to_owned(),
-            "observed_packet_plane_quic_endpoint_candidates 0".to_owned(),
-            "relay_infrastructure_peers 0".to_owned(),
-            "auto_relay_current_candidates 0".to_owned(),
-            "auto_relay_active_reservations 0".to_owned(),
-        ];
-
+        let snapshot = RuntimeHealth {
+            daemon_running: true,
+            configured_peers: Some(1),
+            validated_peers: Some(0),
+            peers_with_supported_path: Some(0),
+            packet_plane_listeners: Some(1),
+            packet_plane_sessions: Some(0),
+            packet_plane_quic_listeners: Some(0),
+            packet_plane_quic_sessions: Some(0),
+            observed_packet_plane_udp_endpoint_candidates: Some(0),
+            observed_packet_plane_quic_endpoint_candidates: Some(0),
+            relay_infrastructure_peers: Some(0),
+            auto_relay_current_candidates: Some(0),
+            auto_relay_active_reservations: Some(0),
+        };
         let verdict = daemon_health_verdict(
-            &lines,
+            &snapshot,
             DaemonHealthRequirements {
                 peers: true,
                 validated_peers: true,
@@ -12520,44 +12448,6 @@ mod tests {
                 "missing failed check {failed}"
             );
         }
-    }
-
-    #[test]
-    fn daemon_health_snapshot_parses_state_lines() {
-        let lines = vec![
-            "daemon state: running".to_owned(),
-            "configured peers: 2".to_owned(),
-            "validated peers: 1".to_owned(),
-            "peers_with_supported_path 1".to_owned(),
-            "packet_plane_listeners 1".to_owned(),
-            "packet_plane_sessions 1".to_owned(),
-            "packet_plane_quic_listeners 1".to_owned(),
-            "packet_plane_quic_sessions 1".to_owned(),
-            "observed_packet_plane_udp_endpoint_candidates 1".to_owned(),
-            "observed_packet_plane_quic_endpoint_candidates 1".to_owned(),
-            "relay_infrastructure_peers 1".to_owned(),
-            "auto_relay_current_candidates 2".to_owned(),
-            "auto_relay_active_reservations 1".to_owned(),
-        ];
-
-        assert_eq!(
-            parse_daemon_health_snapshot(&lines),
-            DaemonHealthSnapshot {
-                daemon_running: true,
-                configured_peers: Some(2),
-                validated_peers: Some(1),
-                peers_with_supported_path: Some(1),
-                packet_plane_listeners: Some(1),
-                packet_plane_sessions: Some(1),
-                packet_plane_quic_listeners: Some(1),
-                packet_plane_quic_sessions: Some(1),
-                observed_packet_plane_udp_endpoint_candidates: Some(1),
-                observed_packet_plane_quic_endpoint_candidates: Some(1),
-                relay_infrastructure_peers: Some(1),
-                auto_relay_current_candidates: Some(2),
-                auto_relay_active_reservations: Some(1),
-            }
-        );
     }
 
     #[test]
