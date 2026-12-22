@@ -117,7 +117,7 @@ if runs relay; then
         ')
     P2P_VPN_PAIRING_SEED="$pairing_seed" \
         isolated node --test "$sdk_tests/pairing-relay-companion.mjs"
-    P2P_VPN_PAIRING_SEED="$pairing_seed" \
+    P2P_VPN_PAIRING_SEED="$pairing_seed" P2P_VPN_SDK_TESTS="$sdk_tests" \
         isolated node --test "$browser/tests/pairing-relay-companion.mjs"
     for scenario in 'production Chromium' 'checkpoint-paired Chromium' 'legacy Chromium'; do
         P2P_VPN_PAIRING_SEED="$pairing_seed" \
@@ -126,10 +126,9 @@ if runs relay; then
 fi
 if runs wire; then
     node --test "$sdk_tests/verify-lan-report.test.mjs" "$sdk_tests/lan-client.test.mjs"
-    for scenario in receiver relay checkpoint-transfer; do
+    for scenario in receiver relay incoming-relay checkpoint-transfer; do
         isolated_underlay node --test --test-concurrency=1 "$sdk_tests/$scenario.mjs"
     done
-    isolated_underlay node --test --test-concurrency=1 "$browser/tests/incoming-relay.mjs"
 fi
 if runs host; then
     P2P_VPN_TEST_DISCOVERY=1 isolated_underlay node "$browser/tests/native-app.mjs"
