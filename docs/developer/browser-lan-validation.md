@@ -82,7 +82,7 @@ UTC November 14), on desktop Chrome 156.0.8078.82 / Node 24.15.0 / Windows:
 
 The published report substitutes the fixture hostname and underlay addresses consistently.
 
-The [machine-readable snapshot](browser-lan-results.json) retains the final public
+The [machine-readable snapshot](https://github.com/hermetic-foundation/libp2p-vpn/blob/ae53ad79284a71329748002a6a1c266f91732219/docs/developer/browser-lan-results.json) retains the final public
 browser report, verdict, native metadata, cleanup checks, artifact hashes and
 current build-source digest. Original WASM milestone evidence remains unchanged.
 The portable bundle was checked for the expected browser identity and absence

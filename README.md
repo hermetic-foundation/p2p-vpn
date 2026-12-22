@@ -34,7 +34,7 @@ This repository packages the applications and the NixOS module.
 - [Configuration](docs/user/configuration.md)
 - [Operations](docs/user/operations.md)
 - [Public libp2p/IPFS Reachability](docs/user/public-libp2p.md)
-- [Architecture](docs/developer/architecture.md)
+- [Architecture](https://github.com/hermetic-foundation/libp2p-vpn/blob/ae53ad79284a71329748002a6a1c266f91732219/docs/developer/architecture.md)
 - [Feature Matrix](docs/developer/feature-matrix.md)
 - [Testing](docs/developer/testing.md)
 - [Network Debugging](docs/developer/network-debugging.md)

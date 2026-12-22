@@ -89,5 +89,5 @@ It was not counted as an assertion failure or as successful verification.
 - No production services or physical devices were changed for this check.
 - Rust and Android suites were not rerun for this test-only change; their separate results remain in the acceptance map.
 
-See the [acceptance map](review-verification.md) for unresolved findings and
+See the [acceptance map](https://github.com/hermetic-foundation/libp2p-vpn/blob/ae53ad79284a71329748002a6a1c266f91732219/docs/developer/review-verification.md) for unresolved findings and
 the separate full consumer-system packaging gap.

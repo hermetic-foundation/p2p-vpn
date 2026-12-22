@@ -85,6 +85,6 @@ Do not remove network profiles, private keys, or membership state.
 
 ## Evidence
 
-- [Protocol design](../developer/demand-driven-lifecycle.md)
+- [Protocol design](https://github.com/hermetic-foundation/libp2p-vpn/blob/ae53ad79284a71329748002a6a1c266f91732219/docs/developer/demand-driven-lifecycle.md)
 - [Earlier battery comparison](../developer/android-cellular-lifecycle-pair-2026-11-13.json)
 - [Latest reference capture](../developer/android-lifecycle-reference-capture-2026-11-14.json)

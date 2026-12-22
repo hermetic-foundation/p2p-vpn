@@ -8,7 +8,7 @@ This is not device-routing certification or a battery measurement.
 
 Runtime activation remains local. Published SDK/DNS components and this artifact
 record do not mean the complete integration is available from `main`.
-The [acceptance ledger](physical-network-acceptance.md) remains authoritative.
+The [acceptance ledger](https://github.com/hermetic-foundation/libp2p-vpn/blob/ae53ad79284a71329748002a6a1c266f91732219/docs/developer/physical-network-acceptance.md) remains authoritative.
 
 ## Build Inputs
 

@@ -11,7 +11,7 @@ with 44 completed and four censored. The redacted index is published below.
 Comparative analysis is [published](kademlia-resource-analysis.md). The
 [final report](kademlia-resource-final-report.md) records acceptance and follow-ups.
 
-See the [workstream plan](kademlia-resource-plan.md).
+See the [workstream plan](https://github.com/hermetic-foundation/libp2p-vpn/blob/ae53ad79284a71329748002a6a1c266f91732219/docs/developer/kademlia-resource-plan.md).
 Phases 1 and 2 remain complete; this phase does not establish production readiness.
 
 ### Version-3 Campaign
@@ -77,7 +77,7 @@ sudo env \
 
 1. Completed: counter aggregation and comparative analysis, including common/current-only fields, reset handling, useful-work comparability, paired variation and censoring.
 2. Completed: [final report and acceptance review](kademlia-resource-final-report.md), including regression/uncertainty decisions, limitations and original phase-3 requirements.
-3. [Phase-4 audit](kademlia-workstream-acceptance.md) and scoped acceptance complete after RM-1, distinct from phase-3 measurement completion; frozen outcomes remain unchanged.
+3. [Phase-4 audit](https://github.com/hermetic-foundation/libp2p-vpn/blob/ae53ad79284a71329748002a6a1c266f91732219/docs/developer/kademlia-workstream-acceptance.md) and scoped acceptance complete after RM-1, distinct from phase-3 measurement completion; frozen outcomes remain unchanged.
 
 Neither phase 3 nor production readiness is established by collection completion.
 
@@ -396,7 +396,7 @@ passed; no runtime, Android, or Lean verification was added for this reader.
 - Record full revisions, binary hashes, compiler, profile, environment, and harness hashes before runs.
 - Use matching optimized build settings; inspect cache and disk budgets before building.
 - Preserve baseline registry Kademlia and current vendored Kademlia. Their implementation difference is part of the comparison.
-- Separate subject artifacts to avoid stale executable reuse documented in the [earlier comparison](idle-resource-comparison.md#reproduction-notes).
+- Separate subject artifacts to avoid stale executable reuse documented in the [earlier comparison](https://github.com/hermetic-foundation/libp2p-vpn/blob/ae53ad79284a71329748002a6a1c266f91732219/docs/developer/idle-resource-comparison.md#reproduction-notes).
 
 Both optimized subjects have been built offline in unchanged, revision-pinned
 Jujutsu workspaces. The [build manifest](kademlia-resource-builds.json) records

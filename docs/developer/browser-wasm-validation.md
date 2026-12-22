@@ -113,7 +113,7 @@ Both test members held signed authority for their explicit test host routes.
 No public bootstrap or relay infrastructure was used.
 
 The recorded run is `target/browser-validation-20261113-212224`.
-[Machine-readable evidence](browser-wasm-results.json) retains public peer IDs,
+[Machine-readable evidence](https://github.com/hermetic-foundation/libp2p-vpn/blob/ae53ad79284a71329748002a6a1c266f91732219/docs/developer/browser-wasm-results.json) retains public peer IDs,
 unique response nonces, counters, artifact hashes and the changed-source digest.
 Generated private test keys are not in the report.
 
@@ -132,60 +132,5 @@ The page screenshot was visually inspected after the run. This proves local
 browser/native interoperability and real OS IP delivery. It does not prove a
 two-computer LAN path, Internet/NAT behavior, or browser background operation.
 
-## Verification
-
-From an elevated Windows PowerShell with Rust, Node.js and installed Chrome:
-
-```powershell
-.\scripts\test-browser.ps1
-```
-
-The script builds both peers, obtains the matching checksum-verified official
-wasm-bindgen CLI, verifies Wintun, creates a disposable test network, runs the
-browser checks, validates native counters, and checks cleanup. Use `-SkipBuild`
-to qualify existing artifacts. Evidence uses a new timestamped directory.
-
-Other checks completed:
-
-- `cargo check --locked --tests`, with default native features and with `--features webrtc`.
-- Browser library tests: real userspace TCP SYN/checksum, bounded packet input
-  and HTTP header-injection rejection, supported DTLS curve selection (3 passed).
-- Actual native ICE credential parser tests: v2, v1 compatibility, malformed
-  credentials and unknown versions (3 passed via `rustc --test tests/webrtc_ice.rs`).
-- `scripts/build-browser.ps1 -TestHooks -NativeFixture`, including package generation.
-- PowerShell and JavaScript syntax checks, Rust formatting, and whitespace checks.
-
-Existing compiler dead-code warnings remain. The full historical Rust suite,
-Nix/Android builds, and Linux runtime qualification were not run in this milestone.
-The Nix source fileset includes the new workspace manifest and vendored sources.
-
-## Findings preserved from failed attempts
-
-| Stage | Finding and correction |
-| --- | --- |
-| Original browser adapter | Timed out before VPN authorization on current Chrome. The replacement uses the [WebRTC Direct r2 handshake](https://github.com/libp2p/specs/blob/master/webrtc/webrtc-direct.md), preserving browser-generated ICE credentials. |
-| Native DTLS | ICE connected, then DTLS failed with `invalid named curve`. Backported supported-group selection from [upstream WebRTC 0.13](https://github.com/webrtc-rs/webrtc/blob/v0.13.0/dtls/src/flight/flight0.rs), with explicit rejection when no supported group exists. |
-| Fixture membership | Custom host-route advertisements were rejected until the fixture granted `RouteAuthority`. Production authorization was retained. |
-| Windows HTTP policy | IP SYNs reached Wintun but the service did not respond until a temporary, narrowly scoped inbound firewall rule was applied. |
-| Listener recovery | Windows UDP reset after disconnect could leave the listener without a receive waker. The receive loop now consumes recoverable errors and polls again. |
-| Browser teardown | Reconnect delivered fresh HTTP, but stale DOM handlers invoked released WASM closures. Final shared owners now detach handlers; reset explicitly waits for connection closure. An attempted early data-channel close caused a control timeout and was removed. |
-| Build harness | Windows parallel WASM linking stalled; one linker thread completed. PowerShell needed the child process handle retained to report its exit code reliably. |
-
-Raw attempt logs and reports remain under `target`; they are not replaced by the
-successful verdict. The three vendored patches have their own `P2P_VPN_PATCH.md`
-and original licenses. The browser/native peers remain on libp2p 0.56; existing
-locked package versions were retained while adding the required dependencies.
-
-## Scope of the earlier Windows run
-
-The earlier Windows run covered bounded IPv4 HTTP text in the foreground.
-It did not test cooperation with the Linux discovery companion, IPv6,
-pairing, or checkpoint enrollment.
-
-The browser does not install OS routes or redirect normal browser
-navigation. The fixture's disposable credentials do not establish
-production key management or onboarding readiness.
-
-The next [split-device LAN harness](browser-lan-validation.md) exports the browser
-client for a second device and checks returned evidence against native logs.
-Its local smoke verdict does not extend this record to two physical devices.
+The SDK owns the [verification results, failure cases and qualification limits](https://github.com/hermetic-foundation/libp2p-vpn/blob/ae53ad79284a71329748002a6a1c266f91732219/docs/developer/browser-wasm-validation.md#verification).
+Use this app's commands above to exercise the product UI.

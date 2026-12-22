@@ -108,10 +108,10 @@ Entries locate ownership boundaries; they do not assert complete verification.
 | Area | Existing Result | Reuse Boundary |
 | --- | --- | --- |
 | Worker retirement | [R11 and occupied-worker instrumentation](android-lifecycle-review.md) | Real JNI replacement with a controlled Java latch; not indefinitely stalled JNI |
-| Superseded stop | [A1](android-event-ownership-review.md#a1-superseded-stop) | Three stop paths and two admission orderings; synthesized callback delivery |
-| Health polling | [A2](android-event-ownership-review.md#a2-lost-health-timer) | Recurring JNI reads and one autonomous recovery at `4b90f3bc`; not retry exhaustion |
-| Deferred connect | [A3](android-event-ownership-review.md#a3-deferred-connect-intent) | Injected join success/failure; encrypted storage and JNI startup are real |
-| Multi-network lifecycle | Historical [68-check pass](android-multi-network-review.md) at `deedd041` | Superseded for this audit by the `d6b6b1b0` run and final-source reuse analysis |
+| Superseded stop | [A1](https://github.com/hermetic-foundation/libp2p-vpn/blob/ae53ad79284a71329748002a6a1c266f91732219/docs/developer/android-event-ownership-review.md#a1-superseded-stop) | Three stop paths and two admission orderings; synthesized callback delivery |
+| Health polling | [A2](https://github.com/hermetic-foundation/libp2p-vpn/blob/ae53ad79284a71329748002a6a1c266f91732219/docs/developer/android-event-ownership-review.md#a2-lost-health-timer) | Recurring JNI reads and one autonomous recovery at `4b90f3bc`; not retry exhaustion |
+| Deferred connect | [A3](https://github.com/hermetic-foundation/libp2p-vpn/blob/ae53ad79284a71329748002a6a1c266f91732219/docs/developer/android-event-ownership-review.md#a3-deferred-connect-intent) | Injected join success/failure; encrypted storage and JNI startup are real |
+| Multi-network lifecycle | Historical [68-check pass](https://github.com/hermetic-foundation/libp2p-vpn/blob/ae53ad79284a71329748002a6a1c266f91732219/docs/developer/android-multi-network-review.md) at `deedd041` | Superseded for this audit by the `d6b6b1b0` run and final-source reuse analysis |
 | Native network generations | `supervisor.rs` reactivation and lease tests | Inspect assertions and rerun affected scope before claiming final-source coverage |
 | Formal models | No Lean/Lake files found by repository file search | No applicable existing Lean model identified; not a formal correctness claim |
 
@@ -510,9 +510,9 @@ release packaging, packet delivery or sustained resource attribution.
 | Cellular failure at `6dbb680c` | App selected no underlay; native transport reported network unreachable | OS connectivity capabilities were not retained; cannot distinguish absent OS connectivity from tracker failure |
 | Update failure at `39c2ecb6` | Beta received 4/5 reverse IPv4 replies after replacement; validated OS underlays existed | Correlated packet stages and per-network deltas; final counters and path changes do not locate the missing reply |
 | Isolation failure at `fe950142` | Beta received sequences 1-4, not the fifth reply, after alpha termination | Per-network packet trace and interval deltas; aggregate expired/drop counts do not identify the packet |
-| Restart failures at `bac49191` and `23e5159d` | One network did not regain its peer within the existing deadline | [Admission reproduction](private-discovery-restart-review.md) supports a fixed defect, not attribution of every historical loss |
+| Restart failures at `bac49191` and `23e5159d` | One network did not regain its peer within the existing deadline | [Admission reproduction](https://github.com/hermetic-foundation/libp2p-vpn/blob/ae53ad79284a71329748002a6a1c266f91732219/docs/developer/private-discovery-restart-review.md) supports a fixed defect, not attribution of every historical loss |
 
-The [multi-network report](android-multi-network-review.md) retains original
+The [multi-network report](https://github.com/hermetic-foundation/libp2p-vpn/blob/ae53ad79284a71329748002a6a1c266f91732219/docs/developer/android-multi-network-review.md) retains original
 paths and sanitized samples. Inspect those artifacts during final reconciliation;
 a later pass does not supply missing historical observations.
 

@@ -3,7 +3,7 @@
 ## Results
 
 Six exported checks passed at `cf18fb51` on 2026-09-06. These results close
-specific gaps in the [acceptance map](review-verification.md), not the broader
+specific gaps in the [acceptance map](https://github.com/hermetic-foundation/libp2p-vpn/blob/ae53ad79284a71329748002a6a1c266f91732219/docs/developer/review-verification.md), not the broader
 review goal. No runtime code or test assertions changed for these runs.
 
 | Check | Result | Scope |

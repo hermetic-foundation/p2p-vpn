@@ -383,7 +383,7 @@ The browser signs only an address confirmed by the relay. The companion
 publishes one record valid for 60 seconds.
 
 The option is not available on the public IPFS DHT. A loopback gateway
-address is never published. See the [permit reference](../developer/browser-relay-advertisement.md).
+address is never published. See the [permit reference](https://github.com/hermetic-foundation/libp2p-vpn/blob/ae53ad79284a71329748002a6a1c266f91732219/docs/developer/browser-relay-advertisement.md).
 
 ### Find a code-pairing inviter
 

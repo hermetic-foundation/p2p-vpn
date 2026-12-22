@@ -73,7 +73,7 @@ The fixture has no public routing or access to live user networks. Successful
 runs remove generated files. `P2P_VPN_TUN_E2E_KEEP_TEMP=1` retains protected
 synthetic credentials for debugging; do not publish those files.
 
-See [Linux checkpoint migration](checkpoint-migration.md) for evidence and gaps.
+See [Linux checkpoint migration](https://github.com/hermetic-foundation/libp2p-vpn/blob/ae53ad79284a71329748002a6a1c266f91732219/docs/developer/checkpoint-migration.md) for evidence and gaps.
 
 ## Controlled Idle Sampling
 
@@ -135,7 +135,7 @@ for control queries; package cleanup can remove it even when the test binary sur
 Preserve the selected fixture logging interval and account for host load when
 comparing samples.
 
-Recorded results: [controlled idle comparison](idle-resource-comparison.md).
+Recorded results: [controlled idle comparison](https://github.com/hermetic-foundation/libp2p-vpn/blob/ae53ad79284a71329748002a6a1c266f91732219/docs/developer/idle-resource-comparison.md).
 
 ### Sustained QUIC Sampling
 
@@ -165,13 +165,13 @@ Acceptance requires:
 | Recovery | Final bidirectional five-packet checks pass |
 
 The 2026-09-16 run passed all checks.
-See [QUIC Data Plane](quic.md#sustained-quic-result) for measured values.
+See [QUIC Data Plane](https://github.com/hermetic-foundation/libp2p-vpn/blob/ae53ad79284a71329748002a6a1c266f91732219/docs/developer/quic.md#sustained-quic-result) for measured values.
 
 ### Unavailable Peer Capture
 
 Use `tun_namespace_measures_unavailable_peer_resources` instead of the connected
 idle test name, with the same explicit duration and retained-artifact settings.
-The [frozen S2 protocol](sustained-resource-review.md#unavailable-peer-protocol)
+The [frozen S2 protocol](https://github.com/hermetic-foundation/libp2p-vpn/blob/ae53ad79284a71329748002a6a1c266f91732219/docs/developer/sustained-resource-review.md#unavailable-peer-protocol)
 defines timing, budgets and recovery assertions.
 
 - After warmup, node B's isolated `veth-b` link is brought down.
@@ -1094,7 +1094,7 @@ These tests require Linux namespace and TUN support.
 The opt-in `tun_namespace_recovers_after_tcp_queue_pressure` case additionally
 requires `tc` with netem support. It constrains only a disposable veth link,
 samples runtime queues/RSS, and checks recovery without restarting either daemon.
-See [parameters, reproduction, and evidence limits](queue-pressure-review.md).
+See [parameters, reproduction, and evidence limits](https://github.com/hermetic-foundation/libp2p-vpn/blob/ae53ad79284a71329748002a6a1c266f91732219/docs/developer/queue-pressure-review.md).
 
 | Harness Behavior | Bound |
 | --- | --- |
@@ -1146,7 +1146,7 @@ cargo test --offline --locked --lib \
 
 LAN grace is injected; publication, discovery, connection, and acknowledgement
 use real sockets. This is not long-dormancy, public-WAN, QUIC activation, or
-cellular-energy evidence. See the [contract and fixture notes](demand-lifecycle-control-discovery.md).
+cellular-energy evidence. See the [contract and fixture notes](https://github.com/hermetic-foundation/libp2p-vpn/blob/ae53ad79284a71329748002a6a1c266f91732219/docs/developer/demand-lifecycle-control-discovery.md).
 
 ### TUN Namespace Commands
 

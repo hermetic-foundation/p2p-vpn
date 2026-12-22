@@ -83,7 +83,7 @@ directly with the older multi-network samples or infer a memory improvement.
 | Derived, sanitized summary | [JSON sample](android-network-workflow-review-sample.json) |
 | Original harness report | `/tmp/p2p-vpn-review-history-network-workflow/evidence.json` |
 | Build logs | `/tmp/p2p-vpn-review-history-android-*.log` |
-| Broader acceptance map | [Verification coverage](review-verification.md) |
+| Broader acceptance map | [Verification coverage](https://github.com/hermetic-foundation/libp2p-vpn/blob/ae53ad79284a71329748002a6a1c266f91732219/docs/developer/review-verification.md) |
 
-The [older multi-network run](android-multi-network-review.md) remains separate
+The [older multi-network run](https://github.com/hermetic-foundation/libp2p-vpn/blob/ae53ad79284a71329748002a6a1c266f91732219/docs/developer/android-multi-network-review.md) remains separate
 historical evidence. Passing this scenario does not close the remaining review work.

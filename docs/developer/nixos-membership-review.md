@@ -7,7 +7,7 @@ On 2026-09-06, the exported `nixos-vm-membership-convergence` check passed all
 compilation. Nix returned success and registered the test output.
 
 This replaces the earlier membership-VM result as current review evidence.
-It does not complete the [broader acceptance map](review-verification.md).
+It does not complete the [broader acceptance map](https://github.com/hermetic-foundation/libp2p-vpn/blob/ae53ad79284a71329748002a6a1c266f91732219/docs/developer/review-verification.md).
 
 ## Execution
 
