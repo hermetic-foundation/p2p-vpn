@@ -1298,7 +1298,7 @@ fn run_relay_orchestrator(test_name: &str) {
     fs::write(&start_b, b"start").expect("write node B start file");
     wait_for_file(&temp_dir.join("ready-b"));
     wait_for_daemon_running(&temp_dir, "b");
-    if relay_route_failback::is_test(test_name) {
+    if needs_runtime_reservation(test_name) {
         relay_route_failback::wait_for_reservation(&temp_dir, "b");
     }
     fs::write(&start_a, b"start").expect("write node A start file");
@@ -4241,6 +4241,12 @@ fn dht_overlay_config(
     config
 }
 
+// A route change during authentication can interrupt the first reservation.
+// Let the running SDK recover it before the orchestrator starts the dialer.
+fn needs_runtime_reservation(test: &str) -> bool {
+    test == RELAY_TEST_NAME || relay_route_failback::is_test(test)
+}
+
 async fn run_ready_node(
     config: Config,
     device: TunDevice,
@@ -4265,7 +4271,7 @@ async fn run_ready_node(
         resources: config.resources,
         discovery: config.network.discovery.clone(),
     })?;
-    if !env::args().any(|argument| relay_route_failback::is_test(&argument)) {
+    if !env::args().any(|argument| needs_runtime_reservation(&argument)) {
         wait_for_node_ready(&mut node, &config).await;
     }
     fs::write(ready_file, b"ready").expect("write ready file");
