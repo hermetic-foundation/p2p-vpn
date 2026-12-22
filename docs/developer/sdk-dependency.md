@@ -10,6 +10,28 @@ line, UI, Android VPN service, NixOS module, and release packaging.
 | Browser | `flake.nix` and `flake.lock` | Chromium with separately built bindings |
 | Android | Same flake pin | APK installs JNI and Java from the SDK AAR |
 
+The SDK provides the Android build toolchain, native fixture, and
+offline battery and cellular analysis. The app re-exports those outputs
+from the pin. APK builds, the emulator and physical-device harnesses,
+battery capture, and Windows CLI packaging run from the app checkout.
+
+On x86_64 Linux, these checks cover split Android artifact selection,
+artifact preflight, and the device harnesses without starting a device:
+
+```sh
+system=x86_64-linux
+nix build --offline --no-link \
+  ".#checks.$system.sdk-android-packaging" \
+  ".#checks.$system.android-cross-family-artifacts" \
+  ".#checks.$system.android-battery-paired" \
+  ".#checks.$system.android-cellular-capture" \
+  ".#checks.$system.android-e2e-structure" \
+  ".#checks.$system.android-device-audit-structure"
+```
+
+Offline builds require the locked inputs and their build dependencies in
+the local cache. These checks do not replace an emulator or device run.
+
 ## Update the SDK
 
 1. Change the SDK revision in `Cargo.toml` and `flake.nix`. Keep any
