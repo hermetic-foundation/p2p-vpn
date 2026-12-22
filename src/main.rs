@@ -76,7 +76,7 @@ use p2p_vpn::{
         remote::{RemotePeerStatus, query_peer_status},
         runner::{self, ShutdownReason},
         service::SERVICE_PROTOCOL,
-        tun::{SysctlCommand, TunAddresses, TunDevice, TunRuntimeConfig, route_advmss},
+        tun::{TunAddresses, TunDevice, TunRuntimeConfig, route_advmss},
     },
     wire::{HEADER_LEN, MAX_PAYLOAD_LEN, WIRE_VERSION},
 };
@@ -9609,9 +9609,9 @@ async fn up(
     println!("address4: {}/32", runtime.addresses.ipv4);
     println!("address6: {}/128", runtime.addresses.ipv6);
 
-    let sysctl_commands = runtime.sysctl_commands();
-    let commands = runtime.route_commands();
     if dry_run {
+        let sysctl_commands = runtime.sysctl_commands();
+        let commands = runtime.route_commands();
         println!("dry-run: would create the platform TUN interface and run:");
         for command in &sysctl_commands {
             println!("{command}");
@@ -9660,19 +9660,8 @@ async fn up(
             .map_err(|error| format!("failed to inspect TUN device: {error:?}"))?
     );
 
-    apply_tun_sysctls(&sysctl_commands)?;
-
-    for command in commands {
-        let status = command
-            .execute()
-            .map_err(|error| format!("failed to execute `{command}`: {error}"))?;
-        if !status.success() {
-            return Err(format!("`{command}` exited with {status}"));
-        }
-    }
-
-    apply_tun_sysctls(&sysctl_commands)?;
-    spawn_tun_sysctl_reconciler(sysctl_commands);
+    let _startup = runner::NativeTunRoutes::install(&runtime)
+        .map_err(|error| format!("failed to install TUN routes: {error:?}"))?;
 
     println!("starting libp2p packet forwarding runtime");
     let metrics_interval = metrics_interval_seconds.map(Duration::from_secs);
@@ -9689,35 +9678,6 @@ async fn up(
     ))
     .await
     .map_err(|error| format!("runtime failed: {error:?}"))
-}
-
-fn apply_tun_sysctls(commands: &[SysctlCommand]) -> Result<(), String> {
-    for command in commands {
-        command
-            .execute()
-            .map_err(|error| format!("failed to execute `{command}`: {error}"))?;
-    }
-    Ok(())
-}
-
-fn spawn_tun_sysctl_reconciler(commands: Vec<SysctlCommand>) {
-    tokio::spawn(async move {
-        for delay in [
-            Duration::from_secs(2),
-            Duration::from_secs(5),
-            Duration::from_secs(15),
-        ] {
-            tokio::time::sleep(delay).await;
-            for command in &commands {
-                match command.execute() {
-                    Ok(()) => {}
-                    Err(error) => eprintln!(
-                        "level=warn event=tun_sysctl_reconcile_failed command=\"{command}\" error=\"{error}\""
-                    ),
-                }
-            }
-        }
-    });
 }
 
 async fn shutdown_signal() -> ShutdownReason {
