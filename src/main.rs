@@ -49,7 +49,7 @@ use p2p_vpn::{
         import_pairing_response_config_at,
     },
     queue::QueueStats,
-    route::builtin_ipv4,
+    route::{CompiledRoutes, RouteDetails, builtin_ipv4},
     runtime::{
         bootstrap_check::{
             BootstrapCheckRequirements, BootstrapCheckThreshold, PUBLIC_RELAY_CANDIDATE_LIMIT,
@@ -5482,7 +5482,7 @@ fn status_lines(config: &Config) -> Result<Vec<String>, String> {
         .validate_runtime()
         .map_err(|error| format!("config is not runtime-ready: {error:?}"))?;
     let routes = config
-        .compile_routes()
+        .compile_route_details()
         .map_err(|error| format!("failed to compile routes: {error:?}"))?;
     let defaults = RuntimeDefaults::default();
     let local_peer = config
@@ -5549,7 +5549,7 @@ fn status_lines(config: &Config) -> Result<Vec<String>, String> {
         path_name(defaults.preferred_path),
         defaults.preferred_path.default_score()
     ));
-    lines.push(format!("compiled routes: {}", routes.len()));
+    lines.push(format!("compiled routes: {}", routes.table().len()));
     push_discovery_status(&mut lines, config);
     push_relay_status(&mut lines, config);
     lines.push(format!(
@@ -5570,7 +5570,7 @@ fn status_lines(config: &Config) -> Result<Vec<String>, String> {
             .map(|peer| peer.routes.len())
             .sum::<usize>()
     ));
-    push_route_ownership_status(&mut lines, config, &routes);
+    push_route_ownership_status(&mut lines, &routes, local_peer);
 
     Ok(lines)
 }
@@ -5589,70 +5589,37 @@ fn route_lines(config: &Config, resolve: Option<IpAddr>) -> Result<Vec<String>, 
         .validate_runtime()
         .map_err(|error| format!("config is not runtime-ready: {error:?}"))?;
     let routes = config
-        .compile_routes()
+        .compile_route_details()
         .map_err(|error| format!("failed to compile routes: {error:?}"))?;
-    let mut lines = Vec::new();
+    let mut lines = vec![format!("compiled routes: {}", routes.table().len())];
 
-    lines.push(format!("compiled routes: {}", routes.len()));
     if let Some(destination) = resolve {
-        push_route_resolution_line(&mut lines, config, &routes, destination);
+        let resolved = routes
+            .resolve(destination)
+            .map_or_else(|| "no route".to_owned(), format_route_details);
+        lines.push(format!("resolve: {destination} -> {resolved}"));
     }
     for route in routes.routes() {
-        let (owner_kind, owner_id, owner_name, source) = route_owner_details(config, *route);
-        lines.push(format!(
-            "route: {} owner {} {} name {} metric {} {}",
-            route.prefix, owner_kind, owner_id, owner_name, route.metric, source
-        ));
+        lines.push(format!("route: {}", format_route_details(route)));
     }
 
     Ok(lines)
 }
 
-fn push_route_resolution_line(
-    lines: &mut Vec<String>,
-    config: &Config,
-    routes: &p2p_vpn::route::RouteTable,
-    destination: IpAddr,
-) {
-    if let Some(route) = routes.resolve(destination) {
-        let (owner_kind, owner_id, owner_name, source) = route_owner_details(config, route);
-        lines.push(format!(
-            "resolve: {} -> {} owner {} {} name {} metric {} {}",
-            destination, route.prefix, owner_kind, owner_id, owner_name, route.metric, source
-        ));
-    } else {
-        lines.push(format!("resolve: {destination} -> no route"));
-    }
-}
-
-fn route_owner_details(
-    config: &Config,
-    route: p2p_vpn::route::Route,
-) -> (&'static str, String, String, &'static str) {
-    let local_peer = config.local_peer_id().expect("route config is valid");
-    if route.owner == local_peer {
-        return (
-            "local",
-            config.local_peer().expect("route config is valid"),
-            "-".to_owned(),
-            route_source(
-                config.network.vpn_ip.as_deref(),
-                &config.network.routes,
-                route,
-            ),
-        );
-    }
-
-    let peer = config
-        .peers
-        .iter()
-        .find(|peer| peer.peer_id().is_ok_and(|peer_id| peer_id == route.owner))
-        .expect("compiled route owner is configured");
-    (
-        "peer",
-        peer.id.clone(),
-        peer.name.clone().unwrap_or_else(|| "-".to_owned()),
-        route_source(peer.vpn_ip.as_deref(), &peer.routes, route),
+fn format_route_details(
+    RouteDetails {
+        route,
+        owner,
+        source,
+    }: RouteDetails<'_>,
+) -> String {
+    let kind = if owner.is_local { "local" } else { "peer" };
+    format!(
+        "{} owner {kind} {} name {} metric {} {source}",
+        route.prefix,
+        owner.id,
+        owner.name.as_deref().unwrap_or("-"),
+        route.metric,
     )
 }
 
@@ -5681,7 +5648,7 @@ async fn mtu(path: &PathBuf, live: bool, timeout_seconds: u64) -> Result<(), Str
 
 fn mtu_lines_configured(config: &Config) -> Result<Vec<String>, String> {
     let routes = config
-        .compile_routes()
+        .compile_route_details()
         .map_err(|error| format!("failed to compile routes: {error:?}"))?;
     let effective_mtu = config.effective_packet_mtu();
     let mut lines = vec![
@@ -5696,17 +5663,10 @@ fn mtu_lines_configured(config: &Config) -> Result<Vec<String>, String> {
     ];
 
     for route in routes.routes() {
-        let (owner_kind, owner_id, owner_name, source) = route_owner_details(config, *route);
         lines.push(format!(
-            "route mtu: {} owner {} {} name {} metric {} {} mtu {} advmss {}",
-            route.prefix,
-            owner_kind,
-            owner_id,
-            owner_name,
-            route.metric,
-            source,
-            effective_mtu,
-            advmss_text(route.prefix, effective_mtu)
+            "route mtu: {} mtu {effective_mtu} advmss {}",
+            format_route_details(route),
+            advmss_text(route.route.prefix, effective_mtu)
         ));
     }
 
@@ -5858,72 +5818,26 @@ fn push_relay_status(lines: &mut Vec<String>, config: &Config) {
 
 fn push_route_ownership_status(
     lines: &mut Vec<String>,
-    config: &Config,
-    routes: &p2p_vpn::route::RouteTable,
+    routes: &CompiledRoutes,
+    local_peer: PeerId,
 ) {
-    let local_peer = config.local_peer_id().expect("status config is valid");
-    for route in routes.routes_for(local_peer) {
-        let source = route_source(
-            config.network.vpn_ip.as_deref(),
-            &config.network.routes,
-            route,
-        );
+    for RouteDetails { route, source, .. } in routes.routes_for(local_peer) {
         lines.push(format!(
             "local route: {} metric {} {source}",
             route.prefix, route.metric
         ));
     }
-    for peer in &config.peers {
-        let owner = peer.peer_id().expect("status config is valid");
-        for route in routes.routes_for(owner) {
-            let source = route_source(peer.vpn_ip.as_deref(), &peer.routes, route);
-            lines.push(format!(
-                "peer route: {} {} metric {} {source}",
-                peer.id, route.prefix, route.metric
-            ));
-        }
+    for RouteDetails {
+        route,
+        owner,
+        source,
+    } in routes.routes().filter(|entry| !entry.owner.is_local)
+    {
+        lines.push(format!(
+            "peer route: {} {} metric {} {source}",
+            owner.id, route.prefix, route.metric
+        ));
     }
-}
-
-fn route_source(
-    vpn_ip: Option<&str>,
-    configured_routes: &[RouteConfig],
-    route: p2p_vpn::route::Route,
-) -> &'static str {
-    if vpn_ip.is_some_and(|vpn_ip| vpn_ip_route_matches(vpn_ip, route)) {
-        return "vpn-ip";
-    }
-
-    if configured_routes.iter().any(|configured| {
-        configured.metric == route.metric
-            && configured
-                .prefix()
-                .is_ok_and(|prefix| prefix == route.prefix)
-    }) {
-        "configured"
-    } else {
-        "built-in"
-    }
-}
-
-fn vpn_ip_route_matches(vpn_ip: &str, route: p2p_vpn::route::Route) -> bool {
-    if route.metric != 0 {
-        return false;
-    }
-
-    if vpn_ip.contains('/') {
-        return RouteConfig {
-            prefix: vpn_ip.to_owned(),
-            metric: 0,
-        }
-        .prefix()
-        .is_ok_and(|prefix| prefix == route.prefix);
-    }
-
-    vpn_ip.parse::<IpAddr>().is_ok_and(|address| match address {
-        IpAddr::V4(_) => route.prefix.to_string() == format!("{address}/32"),
-        IpAddr::V6(_) => route.prefix.to_string() == format!("{address}/128"),
-    })
 }
 
 fn metrics(path: &PathBuf, format: MetricsFormat) -> Result<(), String> {
@@ -6028,7 +5942,7 @@ async fn peers(path: &Path, live: bool, timeout_seconds: u64) -> Result<(), Stri
 
 fn peer_lines_configured(config: &Config) -> Result<Vec<String>, String> {
     let routes = config
-        .compile_routes()
+        .compile_route_details()
         .map_err(|error| format!("failed to compile routes: {error:?}"))?;
     let mut lines = vec![format!("peers: {}", config.peers.len())];
 
@@ -6037,11 +5951,7 @@ fn peer_lines_configured(config: &Config) -> Result<Vec<String>, String> {
     Ok(lines)
 }
 
-fn push_peer_config_lines(
-    lines: &mut Vec<String>,
-    config: &Config,
-    routes: &p2p_vpn::route::RouteTable,
-) {
+fn push_peer_config_lines(lines: &mut Vec<String>, config: &Config, routes: &CompiledRoutes) {
     for peer in &config.peers {
         let peer_id = peer.peer_id().expect("peer list config is valid");
         lines.push(format!("peer: {}", peer.id));
@@ -6056,8 +5966,7 @@ fn push_peer_config_lines(
         for address in &peer.addresses {
             lines.push(format!("peer address: {} {}", peer.id, address));
         }
-        for route in routes.routes_for(peer_id) {
-            let source = route_source(peer.vpn_ip.as_deref(), &peer.routes, route);
+        for RouteDetails { route, source, .. } in routes.routes_for(peer_id) {
             lines.push(format!(
                 "peer route: {} {} metric {} {source}",
                 peer.id, route.prefix, route.metric
@@ -6068,7 +5977,7 @@ fn push_peer_config_lines(
 
 async fn peer_lines_live(config: &Config, timeout: Duration) -> Result<Vec<String>, String> {
     let routes = config
-        .compile_routes()
+        .compile_route_details()
         .map_err(|error| format!("failed to compile routes: {error:?}"))?;
     let mut lines = vec![format!("peers: {}", config.peers.len())];
 
@@ -10022,6 +9931,76 @@ mod tests {
                 "route: 10.44.0.2/32 owner peer {} name remote metric 0 vpn-ip",
                 remote.peer_id
             )));
+    }
+
+    #[test]
+    fn route_lines_report_signed_record_only_owner() {
+        let local = NodeIdentity::generate_ed25519().expect("local identity");
+        let remote = NodeIdentity::generate_ed25519().expect("remote identity");
+        let mut config: Config = serde_json::from_value(serde_json::json!({
+            "network": {
+                "name": "lab",
+                "local_peer": local.peer_id,
+                "private_key": local.private_key,
+            }
+        }))
+        .expect("config");
+        let issue = |member: &NodeIdentity, hostname, roles, route_grants| {
+            issue_named_membership_record_for_subject_at(
+                &local,
+                MembershipRecordIssueOptions {
+                    network_name: "lab".to_owned(),
+                    member: MembershipRecordSubject::from_identity(member).expect("subject"),
+                    membership_epoch: 1,
+                    sequence: 1,
+                    revoked: false,
+                    roles,
+                    route_grants,
+                    expires_at_unix_seconds: None,
+                },
+                hostname,
+                1_000,
+            )
+            .expect("signed record")
+        };
+        config.network.member_records = vec![
+            issue(&local, None, vec![MembershipRole::OverlayMember], vec![]),
+            issue(
+                &remote,
+                Some("record-peer"),
+                vec![
+                    MembershipRole::OverlayMember,
+                    MembershipRole::RouteAuthority,
+                ],
+                vec![RouteConfig {
+                    prefix: "10.77.0.0/24".to_owned(),
+                    metric: 44,
+                }],
+            ),
+        ];
+        assert!(config.peers.is_empty());
+
+        let id = &remote.peer_id;
+        let lines = route_lines(&config, Some("10.77.0.9".parse().unwrap())).expect("routes");
+        assert!(lines.contains(&"compiled routes: 5".to_owned()));
+        assert!(lines.contains(&format!(
+            "resolve: 10.77.0.9 -> 10.77.0.0/24 owner peer {id} name record-peer metric 44 signed-grant"
+        )));
+        assert!(lines.contains(&format!(
+            "route: 10.77.0.0/24 owner peer {id} name record-peer metric 44 signed-grant"
+        )));
+        let builtin = builtin_ipv4(id.parse().expect("peer id"));
+        assert!(lines.contains(&format!(
+            "route: {builtin}/32 owner peer {id} name record-peer metric 0 built-in"
+        )));
+        assert!(status_lines(&config).expect("status").contains(&format!(
+            "peer route: {id} 10.77.0.0/24 metric 44 signed-grant"
+        )));
+        assert!(mtu_lines_configured(&config).expect("route MTU").iter().any(|line| {
+            line.starts_with(&format!(
+                "route mtu: 10.77.0.0/24 owner peer {id} name record-peer metric 44 signed-grant mtu "
+            ))
+        }));
     }
 
     #[test]
