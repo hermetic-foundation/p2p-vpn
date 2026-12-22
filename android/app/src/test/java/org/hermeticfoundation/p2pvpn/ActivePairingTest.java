@@ -28,6 +28,25 @@ public final class ActivePairingTest {
     }
 
     @Test
+    public void savedReceiptUsesTheRuntimeEncodingOnRestart() throws Exception {
+        P2pVpnService.ActivePairing original =
+                P2pVpnService.ActivePairing.joiner(NETWORK_ID, "operation-1", "ABCD-EFGH");
+        original.started = true;
+        original.remotePeer = "member";
+        original.transcriptSha256 = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+
+        P2pVpnService.ActivePairing restored =
+                P2pVpnService.ActivePairing.fromJson(original.toJson(), null);
+
+        assertEquals(original.transcriptSha256, restored.transcriptSha256);
+        assertEquals(original.remotePeer, restored.remotePeer);
+        original.transcriptSha256 += "=";
+        assertThrows(
+                P2pVpnException.class,
+                () -> P2pVpnService.ActivePairing.fromJson(original.toJson(), null));
+    }
+
+    @Test
     public void legacyStateBindsToTheOnlyAvailableNetwork() throws Exception {
         String legacy =
                 "{\"version\":1,\"operation_id\":\"operation-1\","

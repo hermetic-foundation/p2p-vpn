@@ -1276,10 +1276,12 @@ public final class P2pVpnService extends VpnService {
             return;
         }
         ProfileJoinRequest request;
+        ProfileJoinOperation operation;
         try {
             request =
                     ProfileJoinRequest.create(
                             pairingCode, requestedHostname, existingNetworkNames());
+            operation = new ProfileJoinOperation(PairingOperationId.generate());
         } catch (P2pVpnException error) {
             pairingDetail = failureMessage(error);
             publishSnapshot();
@@ -1287,8 +1289,6 @@ public final class P2pVpnService extends VpnService {
             return;
         }
 
-        ProfileJoinOperation operation =
-                new ProfileJoinOperation(PairingOperationId.generate());
         String candidateHintsJson = ProfileJoinDiscoveryHints.consumeNextForDebug();
         profileJoinOperation = operation;
         operationInProgress = true;
@@ -1932,7 +1932,8 @@ public final class P2pVpnService extends VpnService {
                     publishSnapshot();
                     return;
                 case COMPLETE:
-                    completePairing(update.remotePeer);
+                case COMPLETE_IN_PLACE:
+                    completePairing(update);
                     return;
                 case POLL:
                     String prefix = activePairing.role == ConnectedEnrollment.Role.INVITER
@@ -2045,13 +2046,13 @@ public final class P2pVpnService extends VpnService {
         activePairing.remotePeer = receipt.remotePeer;
     }
 
-    private void completePairing(String remotePeer) {
+    private void completePairing(ConnectedEnrollment.Update update) {
         clearActivePairing();
         recordDiagnosticEvent("pairing_completed");
-        pairingDetail = "Paired with " + remotePeer;
+        pairingDetail = update.remotePeer == null ? "Pairing complete" : "Paired with " + update.remotePeer;
         publishSnapshot();
 
-        if (desiredConnected) {
+        if (desiredConnected && update.action == ConnectedEnrollment.Action.COMPLETE) {
             operationInProgress = true;
             connectionDetail = "Restarting with paired profile";
             publishSnapshot();
@@ -3551,11 +3552,8 @@ public final class P2pVpnService extends VpnService {
                         || (role == ConnectedEnrollment.Role.INVITER && started && code == null)) {
                     throw new P2pVpnException("Saved pairing operation is incomplete");
                 }
-                if (transcript != null && !transcript.matches("[0-9a-f]{64}")) {
-                    throw new P2pVpnException("Saved pairing receipt is invalid");
-                }
-                if (transcript != null && (remotePeer == null || remotePeer.length() > 256)) {
-                    throw new P2pVpnException("Saved pairing peer is invalid");
+                if (transcript != null) {
+                    ConnectedEnrollment.SavedReceipt.restore(transcript, remotePeer);
                 }
                 if ((transcript != null && !started)
                         || (transcript == null && remotePeer != null)) {
