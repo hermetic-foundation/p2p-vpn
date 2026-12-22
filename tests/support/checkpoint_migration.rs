@@ -450,7 +450,10 @@ fn install_common_migration(temp: &Path) {
 
 fn wait_checkpoint(temp: &Path, role: &str, state: &str, members: usize) {
     let expected = format!("checkpoint_sync_state {state}");
-    wait_for_daemon_state(temp, role, Duration::from_secs(40), &expected, |lines| {
+    // An initial resync can be followed by the hostname inventory retry
+    // window. Allow 5 s for scheduling and the final control-socket read.
+    let timeout = scaled_wait_timeout(Duration::from_secs(15 + 45 + 5));
+    wait_for_daemon_state(temp, role, timeout, &expected, |lines| {
         lines.contains(&expected)
             && state_metric_count(lines, "checkpoint_active_members") == Some(members)
     });
