@@ -34,14 +34,11 @@ public final class AndroidRuntimePlanTest {
         assertEquals(ALPHA, networks.getJSONObject(0).getString("id"));
         assertEquals(BETA, networks.getJSONObject(1).getString("id"));
         assertEquals(Arrays.asList(ALPHA, BETA), plan.networkIds);
-        assertEquals(1280, plan.mtu);
         assertEquals("p2p-vpn (2 networks)", plan.sessionName);
-        assertEquals(4, plan.addresses.size());
-        assertEquals("10.42.0.9", plan.addresses.get(0).address);
-        assertEquals("fd42::9", plan.addresses.get(1).address);
-        assertTrue(hasCidr(plan.addresses, "192.0.2.10", 32));
-        assertTrue(hasCidr(plan.addresses, "192.0.2.11", 32));
-        assertEquals(4, plan.routes.size());
+        assertTrue(networks.getJSONObject(0).getString("pairing_state_path")
+                .endsWith("/" + ALPHA + "/pairing-state.json"));
+        assertTrue(networks.getJSONObject(1).getString("membership_state_path")
+                .endsWith("/" + BETA + "/membership-state.json"));
     }
 
     @Test
@@ -56,7 +53,6 @@ public final class AndroidRuntimePlanTest {
 
         assertEquals(Collections.singletonList(ALPHA), plan.networkIds);
         assertEquals("alpha", plan.sessionName);
-        assertFalse(hasCidr(plan.addresses, "192.0.2.11", 32));
         assertFalse(plan.requestJson.contains("peer-beta"));
     }
 
@@ -94,8 +90,6 @@ public final class AndroidRuntimePlanTest {
                         statePaths(ALPHA, BETA));
 
         assertThrows(UnsupportedOperationException.class, () -> plan.networkIds.add(ALPHA));
-        assertThrows(UnsupportedOperationException.class, () -> plan.addresses.clear());
-        assertThrows(UnsupportedOperationException.class, () -> plan.routes.clear());
     }
 
     private static ProfileCollection collection(
@@ -128,7 +122,6 @@ public final class AndroidRuntimePlanTest {
             paths.put(
                     id,
                     new AndroidRuntimePlan.StatePaths(
-                            directory,
                             directory + "/pairing-state.json",
                             directory + "/membership-state.json"));
         }
@@ -164,13 +157,4 @@ public final class AndroidRuntimePlanTest {
         return new JSONObject().put("address", address).put("prefix_length", prefixLength);
     }
 
-    private static boolean hasCidr(
-            Iterable<AndroidProfile.Cidr> cidrs, String address, int prefixLength) {
-        for (AndroidProfile.Cidr cidr : cidrs) {
-            if (address.equals(cidr.address) && prefixLength == cidr.prefixLength) {
-                return true;
-            }
-        }
-        return false;
-    }
 }

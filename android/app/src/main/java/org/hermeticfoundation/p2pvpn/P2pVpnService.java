@@ -31,7 +31,6 @@ import android.os.SystemClock;
 import android.util.Log;
 import java.io.File;
 import java.io.IOException;
-import java.net.NetworkInterface;
 import java.net.SocketException;
 import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
@@ -500,12 +499,11 @@ public final class P2pVpnService extends VpnService {
                             profileCollection, inspectedProfiles, runtimeStatePaths());
             publishPhysicalNetworkSnapshot();
             publishPhysicalNetworkInventory();
-            NativeResponse.objectValue(
-                    NativeBridge.nativeValidateStartNetworks(runtimePlan.requestJson));
+            AndroidTunPlan tunPlan = AndroidTunPlan.preflight(runtimePlan.requestJson);
             acquireMulticastLock();
             Builder builder = new Builder();
             builder.setSession(runtimePlan.sessionName);
-            builder.setMtu(runtimePlan.mtu);
+            builder.setMtu(tunPlan.mtu);
             builder.setBlocking(true);
             try {
                 // Every socket created by this process is VPN underlay traffic.
@@ -513,10 +511,10 @@ public final class P2pVpnService extends VpnService {
             } catch (PackageManager.NameNotFoundException error) {
                 throw new P2pVpnException("Failed to isolate VPN transport sockets", error);
             }
-            for (AndroidProfile.Cidr address : runtimePlan.addresses) {
+            for (AndroidProfile.Cidr address : tunPlan.addresses) {
                 builder.addAddress(address.inetAddress, address.prefixLength);
             }
-            for (AndroidProfile.Cidr route : runtimePlan.routes) {
+            for (AndroidProfile.Cidr route : tunPlan.routes) {
                 builder.addRoute(route.inetAddress, route.prefixLength);
             }
             Intent configureIntent = new Intent(this, MainActivity.class);
@@ -993,8 +991,7 @@ public final class P2pVpnService extends VpnService {
     }
 
     private static AndroidProfile inspectProfile(String configJson) throws P2pVpnException {
-        return AndroidProfile.fromNative(
-                NativeResponse.objectValue(NativeBridge.nativeInspectProfile(configJson)));
+        return AndroidProfile.inspect(configJson);
     }
 
     private static void validateProfileCollection(
@@ -1097,8 +1094,7 @@ public final class P2pVpnService extends VpnService {
             AndroidRuntimePlan runtimePlan =
                     AndroidRuntimePlan.create(
                             collection, profiles, runtimeStatePaths(files));
-            NativeResponse.objectValue(
-                    NativeBridge.nativeValidateStartNetworks(runtimePlan.requestJson));
+            AndroidTunPlan.preflight(runtimePlan.requestJson);
         }
         profileStore.save(collection.toJson());
         assignLoadedProfile(collection, profiles, files, selected);
@@ -1903,46 +1899,50 @@ public final class P2pVpnService extends VpnService {
             return;
         }
         try {
-            if (activePairing.transcriptSha256 != null) {
-                acknowledgeAppliedPairing();
-                return;
+            ProfileCollection.Entry network =
+                    profileCollection == null ? null : profileCollection.find(activePairing.networkId);
+            RuntimeFiles files = runtimeFiles.get(activePairing.networkId);
+            ConnectedEnrollment.SavedReceipt saved = activePairing.transcriptSha256 == null
+                    ? null : ConnectedEnrollment.SavedReceipt.restore(
+                            activePairing.transcriptSha256, activePairing.remotePeer);
+            ConnectedEnrollment.Update update = activePairing.enrollment().advance(
+                    activePairing.started, activePairing.code, saved,
+                    network == null ? null : network.configJson,
+                    files == null ? null : files.directory.getAbsolutePath(),
+                    this::saveEnrolledProfile);
+            activePairing.candidate = update.candidate;
+            switch (update.action) {
+                case STARTED:
+                    profileStore.savePairing(activePairing.toJson(
+                            true, update.code, activePairing.transcriptSha256, activePairing.remotePeer));
+                    activePairing.code = update.code;
+                    activePairing.started = true;
+                    pairingDetail = activePairing.role == ConnectedEnrollment.Role.INVITER
+                            ? "Waiting for a pairing request" : "Finding the inviting peer";
+                    publishSnapshot();
+                    schedulePairingResume(0);
+                    return;
+                case AWAIT_APPROVAL:
+                    pairingDetail = "Review the pairing request";
+                    break;
+                case TERMINAL:
+                    pairingDetail = update.failureMessage == null
+                            ? "Pairing ended: " + update.phase : update.failureMessage;
+                    clearActivePairing();
+                    publishSnapshot();
+                    return;
+                case COMPLETE:
+                    completePairing(update.remotePeer);
+                    return;
+                case POLL:
+                    String prefix = activePairing.role == ConnectedEnrollment.Role.INVITER
+                            ? "Inviting: " : "Joining: ";
+                    pairingDetail = prefix + update.phase.replace('_', ' ');
+                    break;
             }
-            if (!activePairing.started) {
-                PairRpc.Result result =
-                        activePairing.role == ActivePairing.Role.INVITER
-                                ? PairRpc.call(
-                                        activePairing.networkId,
-                                        PairRpc.open(
-                                                activePairing.operationId,
-                                                PAIRING_TIMEOUT_SECONDS))
-                                : PairRpc.call(
-                                        activePairing.networkId,
-                                        PairRpc.join(
-                                                activePairing.operationId,
-                                                activePairing.code,
-                                                PAIRING_TIMEOUT_SECONDS));
-                String expectedKind =
-                        activePairing.role == ActivePairing.Role.INVITER
-                                ? "open_started"
-                                : "join_started";
-                if (!expectedKind.equals(result.kind)
-                        || !activePairing.operationId.equals(
-                                result.value.getString("operation_id"))) {
-                    throw new P2pVpnException("Pairing RPC started a different operation");
-                }
-                if (activePairing.role == ActivePairing.Role.INVITER) {
-                    activePairing.code = result.value.getString("code");
-                }
-                activePairing.started = true;
-            }
-            persistActivePairing();
-            pairingDetail =
-                    activePairing.role == ActivePairing.Role.INVITER
-                            ? "Waiting for a pairing request"
-                            : "Finding the inviting peer";
             publishSnapshot();
-            schedulePairingPoll(0);
-        } catch (P2pVpnException | JSONException | RuntimeException | LinkageError error) {
+            schedulePairingResume(PAIRING_POLL_MILLIS);
+        } catch (P2pVpnException | RuntimeException | LinkageError error) {
             pairingDetail = failureMessage(error);
             publishSnapshot();
             if (activePairing != null && connected) {
@@ -1958,18 +1958,11 @@ public final class P2pVpnService extends VpnService {
             return;
         }
         try {
-            PairRpc.Result result =
-                    PairRpc.call(
-                            activePairing.networkId,
-                            PairRpc.approve(
-                                    activePairing.operationId,
-                                    activePairing.candidate.approvalId,
-                                    normalizeHostname(hostname)));
-            PairRpc.operationStatus(result);
+            activePairing.enrollment().approve(activePairing.candidate, normalizeHostname(hostname));
             activePairing.candidate = null;
             pairingDetail = "Finalizing pairing";
             publishSnapshot();
-            schedulePairingPoll(0);
+            schedulePairingResume(0);
         } catch (P2pVpnException | RuntimeException | LinkageError error) {
             pairingDetail = failureMessage(error);
             publishSnapshot();
@@ -1983,13 +1976,7 @@ public final class P2pVpnService extends VpnService {
             return;
         }
         try {
-            PairRpc.Result result =
-                    PairRpc.call(
-                            activePairing.networkId,
-                            PairRpc.reject(
-                                    activePairing.operationId,
-                                    activePairing.candidate.approvalId));
-            PairRpc.operationStatus(result);
+            activePairing.enrollment().reject(activePairing.candidate);
             pairingDetail = "Pairing request rejected";
             recordDiagnosticEvent("pairing_rejected");
             clearActivePairing();
@@ -2031,144 +2018,37 @@ public final class P2pVpnService extends VpnService {
         return true;
     }
 
-    private void schedulePairingPoll(long delayMillis) {
-        cancel(pairingFuture);
-        pairingFuture =
-                worker.schedule(this::pollPairing, delayMillis, TimeUnit.MILLISECONDS);
-    }
-
     private void schedulePairingResume(long delayMillis) {
         cancel(pairingFuture);
         pairingFuture =
                 worker.schedule(this::resumeActivePairing, delayMillis, TimeUnit.MILLISECONDS);
     }
 
-    private void pollPairing() {
-        pairingFuture = null;
-        if (activePairing == null || !connected) {
-            return;
+    private void saveEnrolledProfile(AndroidProfile updated, ConnectedEnrollment.Receipt receipt)
+            throws P2pVpnException {
+        String networkId = activePairing.networkId;
+        ProfileCollection.Entry network = profileCollection.find(networkId);
+        ProfileCollection updatedCollection =
+                profileCollection.replace(network.withConfig(updated.configJson));
+        profileStore.saveCompletedPairing(updatedCollection.toJson(),
+                activePairing.toJson(receipt.transcriptSha256, receipt.remotePeer));
+
+        Map<String, AndroidProfile> updatedProfiles = new LinkedHashMap<>(inspectedProfiles);
+        updatedProfiles.put(networkId, updated);
+        profileCollection = updatedCollection;
+        inspectedProfiles = Collections.unmodifiableMap(updatedProfiles);
+        if (networkId.equals(selectedNetworkId)) {
+            profile = updated;
         }
-        if (activePairing.transcriptSha256 != null) {
-            resumeActivePairing();
-            return;
-        }
-        try {
-            PairRpc.OperationStatus status =
-                    PairRpc.operationStatus(
-                            PairRpc.call(
-                                    activePairing.networkId,
-                                    PairRpc.status(activePairing.operationId)));
-            if (!activePairing.operationId.equals(status.operationId)) {
-                throw new P2pVpnException("Pairing status belongs to another operation");
-            }
-            EnrollmentDecision.Action action =
-                    EnrollmentDecision.evaluate(
-                            status.phase, status.artifactsReady, status.candidate != null);
-            if (action == EnrollmentDecision.Action.APPLY_ARTIFACTS) {
-                applyPairingArtifacts();
-                return;
-            }
-            if (action == EnrollmentDecision.Action.AWAIT_APPROVAL) {
-                activePairing.candidate = status.candidate;
-                pairingDetail = "Review the pairing request";
-            } else if (action == EnrollmentDecision.Action.TERMINAL) {
-                pairingDetail =
-                        status.failureMessage == null
-                                ? "Pairing ended: " + status.phase
-                                : status.failureMessage;
-                clearActivePairing();
-                publishSnapshot();
-                return;
-            } else {
-                pairingDetail = pairingProgress(status);
-            }
-            publishSnapshot();
-            schedulePairingPoll(PAIRING_POLL_MILLIS);
-        } catch (P2pVpnException | RuntimeException | LinkageError error) {
-            pairingDetail = failureMessage(error);
-            publishSnapshot();
-            if (activePairing != null && connected) {
-                schedulePairingPoll(PAIRING_POLL_MILLIS);
-            }
-        }
+
+        activePairing.transcriptSha256 = receipt.transcriptSha256;
+        activePairing.remotePeer = receipt.remotePeer;
     }
 
-    private void applyPairingArtifacts() {
-        if (activePairing == null) {
-            return;
-        }
-        try {
-            PairRpc.Result result =
-                    PairRpc.call(
-                            activePairing.networkId,
-                            PairRpc.artifacts(activePairing.operationId));
-            if (!"artifacts".equals(result.kind)) {
-                throw new P2pVpnException("Pairing RPC did not return enrollment artifacts");
-            }
-            JSONObject artifacts = result.value;
-            JSONObject receipt = artifacts.getJSONObject("receipt");
-            String transcript = receipt.getString("transcript_sha256");
-            String remotePeer = receipt.getString("remote_peer");
-
-            if (profileCollection == null) {
-                throw new P2pVpnException("Pairing network profile is unavailable");
-            }
-            ProfileCollection.Entry pairingNetwork =
-                    profileCollection.find(activePairing.networkId);
-            RuntimeFiles pairingRuntimeFiles = runtimeFiles.get(activePairing.networkId);
-            if (pairingNetwork == null || pairingRuntimeFiles == null) {
-                throw new P2pVpnException("Pairing network profile is unavailable");
-            }
-            AndroidProfile updated =
-                    AndroidProfile.fromNative(
-                            NativeResponse.objectValue(
-                                    NativeBridge.nativeApplyPairingArtifacts(
-                                            pairingNetwork.configJson,
-                                            artifacts.toString(),
-                                            pairingRuntimeFiles.directory.getAbsolutePath())));
-
-            // Durably save the new identity bindings before compacting native enrollment state.
-            ProfileCollection updatedCollection =
-                    profileCollection.replace(pairingNetwork.withConfig(updated.configJson));
-            profileStore.save(updatedCollection.toJson());
-            Map<String, AndroidProfile> updatedProfiles = new LinkedHashMap<>(inspectedProfiles);
-            updatedProfiles.put(activePairing.networkId, updated);
-            profileCollection = updatedCollection;
-            inspectedProfiles = Collections.unmodifiableMap(updatedProfiles);
-            if (activePairing.networkId.equals(selectedNetworkId)) {
-                profile = updated;
-            }
-            activePairing.transcriptSha256 = transcript;
-            activePairing.remotePeer = remotePeer;
-            persistActivePairing();
-            acknowledgeAppliedPairing();
-        } catch (P2pVpnException | JSONException | RuntimeException | LinkageError error) {
-            pairingDetail = failureMessage(error);
-            publishSnapshot();
-            if (activePairing != null && connected) {
-                schedulePairingPoll(PAIRING_POLL_MILLIS);
-            }
-        }
-    }
-
-    private void acknowledgeAppliedPairing()
-            throws P2pVpnException, JSONException {
-        if (activePairing == null || activePairing.transcriptSha256 == null) {
-            throw new P2pVpnException("No applied pairing is awaiting acknowledgement");
-        }
-        PairRpc.Result acknowledged =
-                PairRpc.call(
-                        activePairing.networkId,
-                        PairRpc.acknowledge(
-                                activePairing.operationId, activePairing.transcriptSha256));
-        if (!"acknowledged".equals(acknowledged.kind)) {
-            throw new P2pVpnException("Pairing RPC did not acknowledge enrollment");
-        }
-
-        String remotePeer = activePairing.remotePeer;
+    private void completePairing(String remotePeer) {
         clearActivePairing();
         recordDiagnosticEvent("pairing_completed");
-        pairingDetail = remotePeer == null ? "Pairing complete" : "Paired with " + remotePeer;
+        pairingDetail = "Paired with " + remotePeer;
         publishSnapshot();
 
         if (desiredConnected) {
@@ -2193,8 +2073,7 @@ public final class P2pVpnService extends VpnService {
             return;
         }
         try {
-            PairRpc.call(
-                    activePairing.networkId, PairRpc.cancel(activePairing.operationId));
+            activePairing.enrollment().cancel();
         } catch (P2pVpnException | RuntimeException | LinkageError ignored) {
             // The runtime is stopping and durable pairing state expires independently.
         }
@@ -2257,7 +2136,6 @@ public final class P2pVpnService extends VpnService {
             paths.put(
                     entry.getKey(),
                     new AndroidRuntimePlan.StatePaths(
-                            files.directory.getAbsolutePath(),
                             files.pairingState.getAbsolutePath(),
                             files.membershipState.getAbsolutePath()));
         }
@@ -2562,57 +2440,19 @@ public final class P2pVpnService extends VpnService {
             if (!isInventoryPhysicalNetwork(available.capabilities) || available.properties == null) {
                 physicalInventory.invalidate(handle, available.callbackToken);
             } else {
-                String name = available.properties.getInterfaceName();
-                NetworkInterface networkInterface = name == null ? null : NetworkInterface.getByName(name);
-                if (networkInterface == null || networkInterface.getIndex() <= 0) {
-                    throw new IllegalArgumentException("Physical interface is unavailable");
-                }
-                List<LinkAddress> links = available.properties.getLinkAddresses();
-                List<android.net.RouteInfo> routes = available.properties.getRoutes();
-                List<java.net.InetAddress> dnsServers = available.properties.getDnsServers();
-                if (links.size() > PhysicalNetworkInventory.MAX_ADDRESSES
-                        || routes.size() > PhysicalNetworkInventory.MAX_ROUTES
-                        || dnsServers.size() > PhysicalNetworkInventory.MAX_DNS_SERVERS) {
-                    throw new IllegalArgumentException("Physical interface exceeds inventory limits");
-                }
-                List<String> addresses = new ArrayList<>();
-                for (LinkAddress link : links) {
-                    java.net.InetAddress address = link.getAddress();
-                    if (!address.isAnyLocalAddress() && !address.isLoopbackAddress() && !address.isMulticastAddress()) {
-                        addresses.add(unscopedAddress(address));
-                    }
-                }
-                List<PhysicalNetworkInventory.Route> publishedRoutes = new ArrayList<>();
-                for (android.net.RouteInfo route : routes) {
-                    Boolean unicast = Build.VERSION.SDK_INT >= 33
-                            ? route.getType() == android.net.RouteInfo.RTN_UNICAST : null;
-                    PhysicalNetworkInventory.Route candidate = PhysicalNetworkInventory.Route.candidate(
-                            unscopedAddress(route.getDestination().getAddress()),
-                            route.getDestination().getPrefixLength(),
-                            route.getGateway() == null ? null : unscopedAddress(route.getGateway()),
-                            unicast);
-                    if (candidate != null) publishedRoutes.add(candidate);
-                }
-                List<String> publishedDnsServers = new ArrayList<>();
-                for (java.net.InetAddress server : dnsServers) {
-                    // The Network's interface supplies link-local scope when used.
-                    publishedDnsServers.add(unscopedAddress(server));
-                }
-                physicalInventory.update(handle, available.callbackToken, new PhysicalNetworkInventory.Data(
-                        physicalNetworkKind(available.capabilities), name, networkInterface.getIndex(),
-                        available.capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED),
-                        addresses, publishedRoutes, publishedDnsServers,
-                        Build.VERSION.SDK_INT >= 28 && available.properties.isPrivateDnsActive()));
+                physicalInventory.update(handle, available.callbackToken,
+                        PhysicalNetworkInventory.Data.fromLinkProperties(
+                                PhysicalNetworkInventory.Kind.valueOf(
+                                        physicalNetworkKind(available.capabilities).name()),
+                                available.capabilities.hasCapability(
+                                        NetworkCapabilities.NET_CAPABILITY_VALIDATED),
+                                available.properties));
             }
         } catch (SocketException | IllegalArgumentException | SecurityException error) {
             physicalInventory.invalidate(handle, available.callbackToken);
             recordDiagnosticEvent("underlay_inventory_record_unavailable");
         }
         queuePhysicalInventoryPublication();
-    }
-
-    private static String unscopedAddress(java.net.InetAddress address) {
-        return address.getHostAddress().split("%", 2)[0];
     }
 
     private void queuePhysicalInventoryPublication() {
@@ -2757,7 +2597,7 @@ public final class P2pVpnService extends VpnService {
 
     private void publishSnapshot() {
         refreshVpnMode(false);
-        PairRpc.Candidate candidate = activePairing == null ? null : activePairing.candidate;
+        ConnectedEnrollment.Candidate candidate = activePairing == null ? null : activePairing.candidate;
         List<NetworkSnapshot> networks = networkSnapshots();
         snapshot =
                 new Snapshot(
@@ -3055,11 +2895,6 @@ public final class P2pVpnService extends VpnService {
 
     private boolean isDebuggable() {
         return (getApplicationInfo().flags & ApplicationInfo.FLAG_DEBUGGABLE) != 0;
-    }
-
-    private static String pairingProgress(PairRpc.OperationStatus status) {
-        String phase = status.phase.replace('_', ' ');
-        return ("inviter".equals(status.role) ? "Inviting: " : "Joining: ") + phase;
     }
 
     private static List<String> runtimeMetrics(JSONObject status) throws P2pVpnException {
@@ -3599,25 +3434,20 @@ public final class P2pVpnService extends VpnService {
         private static final int LEGACY_VERSION = 1;
         private static final int VERSION = 2;
 
-        enum Role {
-            INVITER,
-            JOINER
-        }
-
         final String networkId;
         final String operationId;
-        final Role role;
+        final ConnectedEnrollment.Role role;
         final boolean needsMigration;
         String code;
         boolean started;
         String transcriptSha256;
         String remotePeer;
-        PairRpc.Candidate candidate;
+        ConnectedEnrollment.Candidate candidate;
 
         private ActivePairing(
                 String networkId,
                 String operationId,
-                Role role,
+                ConnectedEnrollment.Role role,
                 String code,
                 boolean needsMigration) {
             this.networkId = networkId;
@@ -3632,7 +3462,7 @@ public final class P2pVpnService extends VpnService {
             return new ActivePairing(
                     ProfileCollection.Entry.normalizeNetworkId(networkId),
                     operationId,
-                    Role.INVITER,
+                    ConnectedEnrollment.Role.INVITER,
                     null,
                     false);
         }
@@ -3642,22 +3472,35 @@ public final class P2pVpnService extends VpnService {
             return new ActivePairing(
                     ProfileCollection.Entry.normalizeNetworkId(networkId),
                     operationId,
-                    Role.JOINER,
+                    ConnectedEnrollment.Role.JOINER,
                     code,
                     false);
         }
 
         String displayCode() {
-            return role == Role.INVITER ? code : null;
+            return role == ConnectedEnrollment.Role.INVITER ? code : null;
+        }
+
+        ConnectedEnrollment enrollment() {
+            return new ConnectedEnrollment(networkId, operationId, role, PAIRING_TIMEOUT_SECONDS);
         }
 
         String toJson() throws P2pVpnException {
+            return toJson(started, code, transcriptSha256, remotePeer);
+        }
+
+        String toJson(String transcript, String peer) throws P2pVpnException {
+            return toJson(started, code, transcript, peer);
+        }
+
+        String toJson(boolean started, String code, String transcriptSha256, String remotePeer)
+                throws P2pVpnException {
             try {
                 JSONObject value = new JSONObject();
                 value.put("version", VERSION);
                 value.put("network_id", networkId);
                 value.put("operation_id", operationId);
-                value.put("role", role == Role.INVITER ? "inviter" : "joiner");
+                value.put("role", role == ConnectedEnrollment.Role.INVITER ? "inviter" : "joiner");
                 value.put("code", code == null ? JSONObject.NULL : code);
                 value.put("started", started);
                 value.put(
@@ -3686,11 +3529,11 @@ public final class P2pVpnService extends VpnService {
                                         : value.getString("network_id"));
                 String operationId = value.getString("operation_id");
                 String roleName = value.getString("role");
-                Role role;
+                ConnectedEnrollment.Role role;
                 if ("inviter".equals(roleName)) {
-                    role = Role.INVITER;
+                    role = ConnectedEnrollment.Role.INVITER;
                 } else if ("joiner".equals(roleName)) {
-                    role = Role.JOINER;
+                    role = ConnectedEnrollment.Role.JOINER;
                 } else {
                     throw new P2pVpnException("Saved pairing operation has an invalid role");
                 }
@@ -3704,8 +3547,8 @@ public final class P2pVpnService extends VpnService {
                 if (code != null && (code.isEmpty() || code.length() > 64)) {
                     throw new P2pVpnException("Saved pairing code is invalid");
                 }
-                if ((role == Role.JOINER && code == null)
-                        || (role == Role.INVITER && started && code == null)) {
+                if ((role == ConnectedEnrollment.Role.JOINER && code == null)
+                        || (role == ConnectedEnrollment.Role.INVITER && started && code == null)) {
                     throw new P2pVpnException("Saved pairing operation is incomplete");
                 }
                 if (transcript != null && !transcript.matches("[0-9a-f]{64}")) {

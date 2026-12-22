@@ -3,10 +3,14 @@ package org.hermeticfoundation.p2pvpn;
 import android.content.Context;
 import android.security.keystore.KeyGenParameterSpec;
 import android.security.keystore.KeyProperties;
+import android.system.ErrnoException;
+import android.system.Os;
+import android.system.OsConstants;
 import android.util.AtomicFile;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.File;
+import java.io.FileDescriptor;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
@@ -92,6 +96,33 @@ final class ProfileStore {
                 "saved pairing operation");
     }
 
+    synchronized void saveCompletedPairing(String profileJson, String markerJson)
+            throws P2pVpnException {
+        save(profileJson);
+        verifyPairingWrite(profileFile, profileJson, load());
+        savePairing(markerJson);
+        verifyPairingWrite(pairingFile, markerJson, loadPairing());
+    }
+
+    private static void verifyPairingWrite(AtomicFile file, String expected, String stored)
+            throws P2pVpnException {
+        // AtomicFile.finishWrite does not report rename failure to its caller.
+        if (!expected.equals(stored)) {
+            throw new P2pVpnException("Failed to commit completed pairing");
+        }
+        try {
+            FileDescriptor directory = Os.open(
+                    file.getBaseFile().getParent(), OsConstants.O_RDONLY, 0);
+            try {
+                Os.fsync(directory);
+            } finally {
+                Os.close(directory);
+            }
+        } catch (ErrnoException error) {
+            throw new P2pVpnException("Failed to sync completed pairing", error);
+        }
+    }
+
     synchronized void clearPairing() {
         pairingFile.delete();
     }
@@ -140,6 +171,7 @@ final class ProfileStore {
                 data.write(iv);
                 data.write(ciphertext);
                 data.flush();
+                output.getFD().sync();
                 target.finishWrite(output);
             } catch (IOException error) {
                 if (output != null) {

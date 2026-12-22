@@ -25,7 +25,7 @@ public final class ServiceNetworkCallbackTest {
             PhysicalNetworkInventory inventory = (PhysicalNetworkInventory) get(service, "physicalInventory");
             long token = inventory.available(10);
             inventory.update(10, token, new PhysicalNetworkInventory.Data(
-                    UnderlayTracker.Kind.WIFI, "wlan0", 3, true,
+                    PhysicalNetworkInventory.Kind.WIFI, "wlan0", 3, true,
                     java.util.Collections.singletonList("192.0.2.1"), java.util.Collections.emptyList()));
             long liveRevision = inventory.snapshot().revision;
             ScheduledFuture<?> pending = scope.schedule(() -> fail("retired work ran"), 1, TimeUnit.DAYS);
