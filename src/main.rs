@@ -1,7 +1,7 @@
 #[cfg(all(unix, test))]
 use std::os::unix::fs::PermissionsExt as _;
 use std::{
-    collections::{BTreeSet, HashSet},
+    collections::HashSet,
     fs, io,
     net::{IpAddr, SocketAddr, UdpSocket},
     path::{Path, PathBuf},
@@ -35,9 +35,10 @@ use p2p_vpn::{
         import_invite_config,
     },
     membership::{
-        MAX_MEMBERSHIP_RECORD_INTEGER, MembershipRecordIssueOptions, MembershipRecordMergeStats,
-        MembershipRecordPayload, MembershipRecordSubject, MembershipRole, SignedMembershipRecord,
-        issue_named_membership_record_for_subject_at, validate_membership_record_history,
+        MAX_MEMBERSHIP_RECORD_INTEGER, MembershipRecordIssueOptions, MembershipRecordPayload,
+        MembershipRecordSubject, MembershipRole, SignedMembershipRecord,
+        issue_named_membership_record_for_subject_at,
+        offline::{InstallPolicy, RecordEntry, RecordStatus, install_records_at, report_at},
         validate_membership_records_at,
     },
     metrics::{RuntimeMetrics, prometheus_lines_from_metric_lines},
@@ -570,6 +571,9 @@ enum Command {
         records: Vec<PathBuf>,
         #[arg(short, long)]
         output: Option<PathBuf>,
+        /// Import operator-approved history, including trust roots and expired records.
+        #[arg(long)]
+        seed_history: bool,
         #[arg(long)]
         force: bool,
     },
@@ -1676,8 +1680,19 @@ async fn run_cli() -> Result<(), String> {
             config,
             records,
             output,
+            seed_history,
             force,
-        } => membership_record_install(&config, &records, output.as_deref(), force),
+        } => membership_record_install(
+            &config,
+            &records,
+            output.as_deref(),
+            if seed_history {
+                InstallPolicy::SeedHistory
+            } else {
+                InstallPolicy::KnownNetwork
+            },
+            force,
+        ),
         Command::MembershipRecordList { config } => membership_record_list(&config),
         #[cfg(feature = "battery-diagnostics")]
         Command::DiagnosticProbePause {
@@ -1988,12 +2003,6 @@ struct MembershipRecordIssueArgs {
     revoked: bool,
     expires_at_unix_seconds: Option<u64>,
     force: bool,
-}
-
-#[derive(Clone, Debug)]
-struct MembershipRecordInstallStats {
-    accepted: usize,
-    ignored_stale_or_equal: usize,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
@@ -2611,6 +2620,7 @@ fn membership_record_install(
     config_path: &Path,
     record_paths: &[PathBuf],
     output: Option<&Path>,
+    policy: InstallPolicy,
     force: bool,
 ) -> Result<(), String> {
     let mut config =
@@ -2619,19 +2629,24 @@ fn membership_record_install(
         .iter()
         .map(|path| read_membership_record(path))
         .collect::<Result<Vec<_>, _>>()?;
-    let now = current_unix_seconds_lossy();
-    validate_membership_records_at(&records, &config.network.name, now)
-        .map_err(|error| format!("membership record invalid: {error:?}"))?;
-    let stats = install_config_membership_records(&mut config.network.member_records, &records);
+    let stats = install_records_at(
+        &mut config.network.member_records,
+        &records,
+        &config.network.name,
+        current_unix_seconds_lossy(),
+        policy,
+    )
+    .map_err(|error| format!("membership record install rejected: {error:?}"))?;
     let output_path = output.unwrap_or(config_path);
     let overwrite = force || output.is_none() || output_path == config_path;
 
     write_config_output(&config, output_path, overwrite)?;
     if output_path.to_string_lossy() != "-" {
         println!("membership records accepted: {}", stats.accepted);
+        println!("membership records ignored stale: {}", stats.ignored_stale);
         println!(
-            "membership records ignored stale or equal: {}",
-            stats.ignored_stale_or_equal
+            "membership records ignored replay: {}",
+            stats.ignored_replay
         );
         println!(
             "membership records configured: {}",
@@ -2653,58 +2668,35 @@ fn membership_record_list(config_path: &Path) -> Result<(), String> {
 }
 
 fn membership_record_lines(config: &Config) -> Result<Vec<String>, String> {
-    let now = current_unix_seconds_lossy();
-    validate_membership_record_history(&config.network.member_records, &config.network.name)
-        .map_err(|error| format!("membership record invalid: {error:?}"))?;
-    let mut issuers = BTreeSet::new();
-    for record in &config.network.member_records {
-        issuers.insert(record.payload.issuer_peer.clone());
-    }
-
-    let mut lines = Vec::new();
-    lines.push(format!(
-        "membership records configured: {}",
-        config.network.member_records.len()
-    ));
-    lines.push("membership records valid: true".to_owned());
-    lines.push(format!(
-        "membership records expired: {}",
-        config
-            .network
-            .member_records
-            .iter()
-            .filter(|record| record.is_expired_at(now))
-            .count()
-    ));
-    lines.push(format!("trusted issuers: {}", issuers.len()));
-    for issuer in issuers {
+    let report = report_at(
+        &config.network.member_records,
+        &config.network.name,
+        current_unix_seconds_lossy(),
+    )
+    .map_err(|error| format!("membership record invalid: {error:?}"))?;
+    let count = report.entries.len();
+    let mut lines = vec![
+        format!("membership records configured: {count}"),
+        "membership records valid: true".to_owned(),
+        format!("membership records expired: {}", report.expired),
+        format!("trusted issuers: {}", report.trusted_issuers.len()),
+    ];
+    for issuer in report.trusted_issuers {
         lines.push(format!("trusted issuer: {issuer}"));
     }
-
-    let mut records = config.network.member_records.iter().collect::<Vec<_>>();
-    records.sort_by(|left, right| {
-        left.payload
-            .member_peer
-            .cmp(&right.payload.member_peer)
-            .then(
-                left.payload
-                    .membership_epoch
-                    .cmp(&right.payload.membership_epoch),
-            )
-            .then(left.payload.sequence.cmp(&right.payload.sequence))
-    });
     lines.push(format!(
-        "membership record entries: {}",
-        config.network.member_records.len()
+        "historical signers: {}",
+        report.historical_signers.len()
     ));
-    for record in records {
-        push_membership_record_line(&mut lines, record, now);
+    for signer in report.historical_signers {
+        lines.push(format!("historical signer: {signer}"));
+    }
+    lines.push(format!("membership record entries: {count}"));
+    for entry in report.entries {
+        push_membership_record_line(&mut lines, entry);
     }
 
-    let effective = config
-        .effective_membership()
-        .map_err(|error| format!("failed to compute effective membership: {error:?}"))?;
-    let mut effective_members = effective.overlay_members().collect::<Vec<_>>();
+    let mut effective_members = report.effective.overlay_members().collect::<Vec<_>>();
     effective_members.sort_by_key(|member| member.transport_peer.to_string());
     lines.push(format!(
         "effective overlay members: {}",
@@ -2730,20 +2722,14 @@ fn membership_record_lines(config: &Config) -> Result<Vec<String>, String> {
     Ok(lines)
 }
 
-fn push_membership_record_line(
-    lines: &mut Vec<String>,
-    record: &SignedMembershipRecord,
-    now_unix_seconds: u64,
-) {
-    let payload = &record.payload;
-    let state = if payload.revoked {
-        "revoked"
-    } else if record.is_expired_at(now_unix_seconds) {
-        "expired"
-    } else {
-        "active"
+fn push_membership_record_line(lines: &mut Vec<String>, entry: RecordEntry<'_>) {
+    let payload = &entry.record.payload;
+    let state = match entry.status {
+        RecordStatus::Pending => "pending",
+        RecordStatus::Active => "active",
+        RecordStatus::Expired => "expired",
+        RecordStatus::Revoked => "revoked",
     };
-    let trust_root = payload.issuer_peer == payload.member_peer;
     let expires_at = payload
         .expires_at_unix_seconds
         .map_or_else(|| "never".to_owned(), |expires| expires.to_string());
@@ -2757,7 +2743,7 @@ fn push_membership_record_line(
         membership_roles_text(&payload.roles),
         payload.route_grants.len(),
         expires_at,
-        trust_root
+        entry.trust_root
     ));
     for route in &payload.route_grants {
         lines.push(format!(
@@ -2786,47 +2772,6 @@ fn read_membership_record(path: &Path) -> Result<SignedMembershipRecord, String>
         fs::read(path).map_err(|error| format!("failed to read {}: {error}", path.display()))?;
     serde_json::from_slice(&bytes)
         .map_err(|error| format!("failed to parse {}: {error}", path.display()))
-}
-
-fn install_config_membership_records(
-    records: &mut Vec<SignedMembershipRecord>,
-    incoming: &[SignedMembershipRecord],
-) -> MembershipRecordInstallStats {
-    let merge_stats = merge_config_membership_records(records, incoming);
-    MembershipRecordInstallStats {
-        accepted: merge_stats.accepted,
-        ignored_stale_or_equal: merge_stats.ignored_stale_or_equal,
-    }
-}
-
-fn merge_config_membership_records(
-    records: &mut Vec<SignedMembershipRecord>,
-    incoming: &[SignedMembershipRecord],
-) -> MembershipRecordMergeStats {
-    let mut stats = MembershipRecordMergeStats::default();
-    for incoming_record in incoming {
-        let existing_index = records.iter().position(|record| {
-            record.payload.issuer_peer == incoming_record.payload.issuer_peer
-                && record.payload.member_peer == incoming_record.payload.member_peer
-        });
-        if let Some(index) = existing_index {
-            let existing = &records[index];
-            if (
-                incoming_record.payload.membership_epoch,
-                incoming_record.payload.sequence,
-            ) > (existing.payload.membership_epoch, existing.payload.sequence)
-            {
-                records[index] = incoming_record.clone();
-                stats.accepted += 1;
-            } else {
-                stats.ignored_stale_or_equal += 1;
-            }
-        } else {
-            records.push(incoming_record.clone());
-            stats.accepted += 1;
-        }
-    }
-    stats
 }
 
 fn write_json_output<T: Serialize>(
@@ -16386,6 +16331,7 @@ mod tests {
             "revocation-record.json",
             "--output",
             "node-a.updated.json",
+            "--seed-history",
             "--force",
         ])
         .expect("install cli");
@@ -16393,6 +16339,7 @@ mod tests {
             config,
             records,
             output,
+            seed_history,
             force,
         } = install.command
         else {
@@ -16408,6 +16355,7 @@ mod tests {
             ]
         );
         assert_eq!(output, Some(PathBuf::from("node-a.updated.json")));
+        assert!(seed_history);
         assert!(force);
     }
 
@@ -16819,6 +16767,7 @@ mod tests {
             &issuer_config,
             std::slice::from_ref(&member_record),
             Some(&output),
+            InstallPolicy::SeedHistory,
             false,
         )
         .expect("install record");
@@ -16834,8 +16783,14 @@ mod tests {
             "10.77.0.0/24"
         );
 
-        membership_record_install(&output, std::slice::from_ref(&member_record), None, false)
-            .expect("reinstall same record");
+        membership_record_install(
+            &output,
+            std::slice::from_ref(&member_record),
+            None,
+            InstallPolicy::KnownNetwork,
+            false,
+        )
+        .expect("reinstall same record");
         let reinstalled = Config::load(&output).expect("load reinstalled config");
         assert_eq!(reinstalled.network.member_records.len(), 1);
 
@@ -16846,54 +16801,58 @@ mod tests {
     }
 
     #[test]
-    fn membership_record_install_keeps_distinct_issuer_records_for_same_member() {
-        let issuer_a = NodeIdentity::generate_ed25519().expect("issuer a");
-        let issuer_b = NodeIdentity::generate_ed25519().expect("issuer b");
-        let member = NodeIdentity::generate_ed25519().expect("member");
-        let record_a = issue_membership_record_for_subject_at(
-            &issuer_a,
-            MembershipRecordIssueOptions {
-                network_name: "lab".to_owned(),
-                member: MembershipRecordSubject::from_identity(&member).expect("member subject"),
-                membership_epoch: 1,
-                sequence: 1,
-                revoked: false,
-                roles: vec![MembershipRole::OverlayMember],
-                route_grants: Vec::new(),
-                expires_at_unix_seconds: None,
-            },
-            1_000,
+    fn membership_record_install_rejects_same_version_revocation_atomically() {
+        let fixture = membership_record_list_fixture();
+        let config_path = temp_config_path("p2p-vpn-install-conflict-config");
+        let update_path = temp_config_path("p2p-vpn-install-conflict-update");
+        let revoke_path = temp_config_path("p2p-vpn-install-conflict-revoke");
+        let member = NodeIdentity::generate_ed25519().expect("another member");
+        let issue = |member: &NodeIdentity, revoked| {
+            issue_membership_record_for_subject_at(
+                &fixture.issuer,
+                MembershipRecordIssueOptions {
+                    network_name: "lab".to_owned(),
+                    member: MembershipRecordSubject::from_identity(member).expect("member subject"),
+                    membership_epoch: 2,
+                    sequence: 3,
+                    revoked,
+                    roles: if revoked {
+                        Vec::new()
+                    } else {
+                        vec![MembershipRole::OverlayMember]
+                    },
+                    route_grants: Vec::new(),
+                    expires_at_unix_seconds: None,
+                },
+                1_001,
+            )
+            .expect("signed record")
+        };
+        write_config_output(&fixture.config, &config_path, false).expect("initial config");
+        write_json_output(&issue(&member, false), &update_path, false, "new grant")
+            .expect("write new grant");
+        write_json_output(
+            &issue(&fixture.member, true),
+            &revoke_path,
+            false,
+            "revocation",
         )
-        .expect("record a");
-        let record_b = issue_membership_record_for_subject_at(
-            &issuer_b,
-            MembershipRecordIssueOptions {
-                network_name: "lab".to_owned(),
-                member: MembershipRecordSubject::from_identity(&member).expect("member subject"),
-                membership_epoch: 1,
-                sequence: 1,
-                revoked: false,
-                roles: vec![MembershipRole::OverlayMember],
-                route_grants: Vec::new(),
-                expires_at_unix_seconds: None,
-            },
-            1_000,
-        )
-        .expect("record b");
-        let mut records = vec![record_a];
+        .expect("write revocation");
+        let before = fs::read(&config_path).expect("initial bytes");
+        let result = membership_record_install(
+            &config_path,
+            &[update_path.clone(), revoke_path.clone()],
+            None,
+            InstallPolicy::KnownNetwork,
+            false,
+        );
+        let after = fs::read(&config_path).expect("config after install");
+        let _ = fs::remove_file(&config_path);
+        let _ = fs::remove_file(&update_path);
+        let _ = fs::remove_file(&revoke_path);
 
-        let stats =
-            install_config_membership_records(&mut records, std::slice::from_ref(&record_b));
-
-        assert_eq!(stats.accepted, 1);
-        assert_eq!(stats.ignored_stale_or_equal, 0);
-        assert_eq!(records.len(), 2);
-
-        let stale = install_config_membership_records(&mut records, &[record_b]);
-
-        assert_eq!(stale.accepted, 0);
-        assert_eq!(stale.ignored_stale_or_equal, 1);
-        assert_eq!(records.len(), 2);
+        assert!(result.unwrap_err().contains("ConflictingRecordVersion"));
+        assert_eq!(after, before);
     }
 
     #[test]
@@ -16953,6 +16912,7 @@ mod tests {
             &issuer_config,
             std::slice::from_ref(&member_record),
             Some(&output),
+            InstallPolicy::SeedHistory,
             false,
         )
         .expect_err("wrong network should be rejected");
@@ -17090,6 +17050,35 @@ mod tests {
             "effective member route grant: {} 10.77.0.0/24 metric 55",
             fixture.member.peer_id
         )));
+    }
+
+    #[test]
+    fn membership_record_lines_distinguish_historical_signers_from_trusted_issuers() {
+        let mut fixture = membership_record_list_fixture();
+        let signer = NodeIdentity::generate_ed25519().expect("historical signer");
+        let unrelated_grant = issue_membership_record_for_subject_at(
+            &signer,
+            MembershipRecordIssueOptions {
+                network_name: "lab".to_owned(),
+                member: MembershipRecordSubject::from_identity(&fixture.member)
+                    .expect("member subject"),
+                membership_epoch: 9,
+                sequence: 1,
+                revoked: false,
+                roles: vec![MembershipRole::OverlayMember],
+                route_grants: Vec::new(),
+                expires_at_unix_seconds: None,
+            },
+            1_000,
+        )
+        .expect("signed historical grant");
+        fixture.config.network.member_records.push(unrelated_grant);
+
+        let lines = membership_record_lines(&fixture.config).expect("membership record lines");
+        assert!(lines.contains(&"trusted issuers: 1".to_owned()));
+        assert!(lines.contains(&format!("trusted issuer: {}", fixture.issuer.peer_id)));
+        assert!(!lines.contains(&format!("trusted issuer: {}", signer.peer_id)));
+        assert!(lines.contains(&format!("historical signer: {}", signer.peer_id)));
     }
 
     #[test]

@@ -241,6 +241,18 @@ p2p-vpn membership-record-install --help
 p2p-vpn membership-record-list --help
 ```
 
+`membership-record-install` checks updates against the trust anchors already
+configured for the network. It ignores exact replays and stale versions
+separately. A different record with the same issuer, member, epoch, and
+sequence rejects the entire batch. A valid newer revocation takes effect
+without deleting the earlier signed history.
+
+Use `--seed-history` only to import operator-approved history, such as a
+network's first trust root or a backup containing expired records.
+This option can change the network's trust anchors.
+`membership-record-list` shows trusted issuers separately from historical
+signers and effective overlay members.
+
 ## Durable State
 
 Learned history must survive a restart before peers are reachable.
