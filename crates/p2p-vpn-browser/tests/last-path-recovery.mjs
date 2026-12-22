@@ -79,9 +79,7 @@ export async function checkLastPathRecovery({
   const lan = [nativeId, true, false];
   const publicLookup = [nativeId, false, true];
   const loss = queries().slice(1);
-  assert.deepEqual(loss[0], lan, 'one automatic round starts on LAN');
-  assert.ok(loss.length >= 2 && loss.length <= 3, 'one or two targeted public lookups after LAN');
-  for (const lookup of loss.slice(1)) assert.deepEqual(lookup, publicLookup);
+  assert.deepEqual(loss, [lan, publicLookup], 'one LAN and one public POST in the automatic round');
   const idleAttempts = await attempts();
   assert.ok(idleAttempts - connectedAttempts <= 1, 'at most one automatic dial of the stale direct address');
 

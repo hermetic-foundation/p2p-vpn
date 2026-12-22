@@ -38,14 +38,10 @@ const checkpointApprove = byId('checkpoint-approve');
 let checkpointCode;
 let vpn;
 let BrowserVpn;
-let BrowserMemberRecovery;
-let memberRecovery;
-let originalPathHints;
+let browserClient;
 let waitingForTraffic = false;
 let networkReturned = false;
 let BrowserPairing;
-let pairingLocator;
-let pairingScopedLocator;
 let discoveryPlan;
 let exportedConfig;
 let exportCheckpoint = false;
@@ -65,14 +61,6 @@ let busy = false;
 let pageSuspended = false;
 let foregroundPoll;
 let foregroundController;
-let preferredLanStarted = false;
-let lanRefresh;
-let preferredGeneration = 0;
-let preferredResult;
-const relayLeases = new WeakMap();
-const RELAY_RENEW_INTERVAL = 60_000;
-const validLeaseId = value => typeof value === 'string' && /^[A-Za-z0-9_-]{32}$/.test(value);
-
 const discoveryMarker = document.querySelector('meta[name="p2p-vpn-discovery"]');
 const discoveryEndpoint = discoveryMarker?.content === '/api/discovery' ? discoveryMarker.content : null;
 const pairingMarker = document.querySelector('meta[name="p2p-vpn-pairing"]');
@@ -84,263 +72,29 @@ const advertisementMarker = document.querySelector('meta[name="p2p-vpn-relay-adv
 const advertisementEndpoint = advertisementMarker?.content === '/api/relay/advertisement/challenge'
   ? advertisementMarker.content : null;
 // Above the companion's 30-second cooldown and below the 60-second signed lifetime.
-const PUBLICATION_INTERVAL = 35_000;
-let relayPublication;
-
-async function publicationRequest(endpoint, body, signal) {
-  const result = await fetch(endpoint, {
-    method: 'POST', mode: 'same-origin', redirect: 'error', cache: 'no-store',
-    headers: { 'Content-Type': 'application/json' },
-    body,
-    signal: AbortSignal.any([signal, AbortSignal.timeout(30_000)]),
-  });
-  if (!result.ok) throw Error(`Relay publication failed (HTTP ${result.status}).`);
-  return result.json();
-}
-
-async function publishReservation(peer, signal) {
-  const challenge = await publicationRequest(advertisementEndpoint, '{}', signal);
-  if (typeof challenge?.address !== 'string') throw Error('Invalid publication challenge.');
-  signal.throwIfAborted();
-  const proof = await peer.sign_relay_advertisement(challenge.address, JSON.stringify(challenge));
-  signal.throwIfAborted();
-  const receipt = await publicationRequest('/api/relay/advertisement/publish', proof, signal);
-  if (receipt?.published !== true) throw Error('The companion did not confirm publication.');
-}
-
-function stopRelayPublication() {
-  relayPublication?.controller.abort();
-  relayPublication = undefined;
-}
-
-function routeHttpError(operation, status) {
-  return Object.assign(new Error(`${operation} failed (HTTP ${status}).`), { status });
-}
-
-function unavailableRoute(error) {
-  return error instanceof TypeError || error.name === 'TimeoutError'
-    || [404, 408, 409, 410, 429, 502, 503, 504].includes(error.status);
-}
-
-async function lookupEndpoints(plan, endpoint = discoveryEndpoint, allowEmpty = false, budgetMs) {
-  const pairingLookup = pairingEndpoint &&
-    (endpoint === pairingEndpoint || endpoint === `${pairingEndpoint}/scoped`);
-  const request = {
-    method: 'POST',
-    mode: 'same-origin',
-    redirect: 'error',
-    cache: 'no-store',
-    headers: { 'Content-Type': 'application/json' },
-    body: plan,
-    // The companion may spend up to 20 seconds on each public locator lookup.
-    signal: AbortSignal.timeout(budgetMs ?? (pairingLookup ? 45_000 : 30_000)),
-  };
-  let result = await fetch(endpoint, request);
-  const retryReason = result.status === 409 && (pairingLookup || endpoint === discoveryEndpoint)
-    ? 'network_changed'
-    : result.status === 504 && pairingLookup ? 'discovery_timeout' : undefined;
-  // A fresh request takes a new route snapshot without extending the original deadline.
-  if (retryReason && (await result.json().catch(() => null))?.error === retryReason) {
-    result = await fetch(endpoint, request);
-  }
-  if (!result.ok) {
-    if (endpoint === pairingLanEndpoint && result.status === 503
-        && (await result.json().catch(() => null))?.error === 'lan_discovery_unavailable') {
-      return { endpoints: [] };
-    }
-    throw routeHttpError('Local discovery', result.status);
-  }
-  const { addresses, source, relay_address: relay, relay_lease_id: lease } = await result.json();
-  if (!Array.isArray(addresses) || addresses.some(address => typeof address !== 'string')
-      || (relay != null && typeof relay !== 'string')
-      || (lease != null && (!relay || !validLeaseId(lease)))) {
-    throw Error('Local discovery returned invalid endpoints.');
-  }
-  if (!allowEmpty && !addresses.length && !relay) {
-    throw Error('No reachable endpoint found for the authorized peer.');
-  }
-  return { endpoints: addresses.slice(0, 8), relay, lease, source };
-}
-
-async function releaseLease(lease) {
-  if (!lease) return;
-  try {
-    await fetch('/api/relay/release', {
-      method: 'POST', mode: 'same-origin', redirect: 'error', cache: 'no-store',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ lease_id: lease.id }),
-      signal: AbortSignal.timeout(2_000), keepalive: true,
-    });
-  } catch {
-    // The companion also expires leases after an idle timeout or route change.
-  }
-}
-
-async function rememberLease(peer, id, address, incoming = false) {
-  const previous = relayLeases.get(peer);
-  if (id && previous?.id === id) return;
-  if (id) relayLeases.set(peer, { id, address, renewAt: 0, incoming, checkAt: 0 });
-  else relayLeases.delete(peer);
-  await releaseLease(previous);
-}
-
-async function relayControl(action, { id, address }, budgetMs = 8_000) {
-  const result = await fetch(`/api/relay/${action}`, {
-    method: 'POST', mode: 'same-origin', redirect: 'error', cache: 'no-store',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ lease_id: id, relay_address: address }),
-    signal: AbortSignal.timeout(Math.min(budgetMs, 8_000)),
-  });
-  if (!result.ok) throw routeHttpError(`Relay ${action}`, result.status);
-  return result.json();
-}
-
-async function refreshRelayLease(lease) {
-  // Set a retry deadline before awaiting, to bound parallel attempts.
-  lease.renewAt = performance.now() + 10_000;
-  const { active } = await relayControl('activate', lease);
-  if (active !== true) throw Error('The companion did not activate the relay.');
-  lease.renewAt = performance.now() + RELAY_RENEW_INTERVAL;
-}
-
 window.addEventListener('pagehide', () => {
   pageSuspended = true;
   pauseForeground();
-  stopRelayPublication();
   const peer = vpn ?? pendingApproval?.peer;
-  if (peer) void releaseLease(relayLeases.get(peer));
+  if (peer) void browserClient.suspend(peer);
 });
 window.addEventListener('pageshow', () => {
   pageSuspended = false;
   scheduleForeground();
 });
 
-async function replaceDiscoveredPaths(peer, { endpoints, relay, lease }) {
-  try {
-    await peer.replace_discovered_paths(JSON.stringify(endpoints), relay ?? undefined);
-  } catch (error) {
-    if (lease) await releaseLease({ id: lease });
-    throw error;
-  }
-  await rememberLease(peer, lease, relay);
-}
-
-async function connectWithLease(peer) {
-  const session = await peer.connect();
-  const lease = relayLeases.get(peer);
-  if (JSON.parse(session).transport !== 'circuit-relay') await rememberLease(peer);
-  else if (lease) await refreshRelayLease(lease);
-  return session;
-}
-
-function newBrowserPeer(configJson, endpoints, relay) {
-  const peer = relay
-    ? BrowserVpn.with_relay(configJson, endpoints[0] ?? '', relay)
-    : new BrowserVpn(configJson, endpoints[0]);
-  try {
-    if (endpoints.length > 1) peer.set_member_endpoints(JSON.stringify(endpoints));
-    return peer;
-  } catch (e) {
-    peer.free();
-    throw e;
-  }
-}
-
-function explicitBrowserPeer(configJson, address) {
-  return address.includes('/p2p-circuit/')
-    ? newBrowserPeer(configJson, [], address)
-    : newBrowserPeer(configJson, [address]);
-}
-
-async function* pairingCandidates(selected, locator, scoped) {
-  if (selected) {
-    yield { endpoint: selected };
-    return;
-  }
-  const attempted = new Set();
-  const channels = [
-    [pairingLanEndpoint, '{}'],
-    [pairingEndpoint && (scoped ? `${pairingEndpoint}/scoped` : pairingEndpoint), JSON.stringify({ locator })],
-  ];
-  for (const [endpoint, request] of channels) {
-    if (!endpoint) continue;
-    const { endpoints, relay, lease } = await lookupEndpoints(request, endpoint, true);
-    const candidates = endpoints.slice(0, 3);
-    if (relay) candidates.push(relay);
-    try {
-      for (const candidate of new Set(candidates)) {
-        if (attempted.has(candidate)) continue;
-        attempted.add(candidate);
-        yield { endpoint: candidate, lease: candidate === relay ? lease : undefined };
-      }
-    } finally {
-      if (lease) await releaseLease({ id: lease });
-    }
-  }
-}
-
 async function approvePairing() {
-  const code = pairCode.value.trim();
-  const hostname = byId('pair-hostname').value.trim() || undefined;
-  const selected = address.value.trim();
   const scoped = pairVersion.value === '1';
-  const network = scoped ? pairNetwork.value.trim() : undefined;
-  const locator = scoped ? pairingScopedLocator(code, network) : pairingLocator(code);
-  const pairing = new BrowserPairing();
-  let lastError;
-  try {
-    for await (const { endpoint, lease } of pairingCandidates(selected, locator, scoped)) {
-      const peerId = /\/p2p\/([^/]+)$/.exec(endpoint)?.[1];
-      if (!peerId) throw Error('Pairing requires a WebRTC address with a pinned peer ID.');
-      let artifacts;
-      try {
-        const pending = () => render('Waiting for approval');
-        artifacts = JSON.parse(await (scoped
-          ? pairing.join_v1(code, network, peerId, endpoint, 300_000, hostname, pending)
-          : pairing.join_v2(code, peerId, endpoint, 300_000, hostname, pending)));
-      } catch (error) {
-        if (selected || error.name !== 'PairingCandidateMiss') throw error;
-        lastError = error;
-        continue;
-      }
-      pairCode.value = '';
-      const approved = await openApprovedPeer(artifacts, pairing);
-      if (lease) {
-        try {
-          const { relay_address: relay, relay_lease_id: nextLease } =
-            await relayControl('handoff', { id: lease, address: endpoint });
-          if (typeof relay !== 'string' || !validLeaseId(nextLease) || nextLease === lease) {
-            throw Error('The companion did not return a fresh relay lease.');
-          }
-          await replaceDiscoveredPaths(approved.candidate, { endpoints: [], relay, lease: nextLease });
-        } catch (e) {
-          try {
-            await approved.candidate.close();
-          } finally {
-            approved.candidate.free();
-          }
-          throw e;
-        }
-      }
-      return approved;
-    }
-    throw lastError ?? Error('No reachable inviter found.');
-  } finally {
-    pairing.free();
-  }
-}
-
-async function openApprovedPeer(artifacts, enrollment) {
-  if (artifacts.kind === 'legacy') {
-    const configJson = JSON.stringify(artifacts.config);
-    return { candidate: explicitBrowserPeer(configJson, artifacts.dial_address), configJson };
-  }
-  if (artifacts.kind === 'checkpoint') {
-    const activation = enrollment.take_checkpoint_activation();
-    if (!activation) throw Error('Approved pairing did not provide checkpoint activation.');
-    return { candidate: await BrowserVpn.open_checkpoint_activation(activation), checkpointApproval: true };
-  }
-  throw Error('Unknown pairing artifact.');
+  const approved = await browserClient.join({
+    code: pairCode.value.trim(),
+    scoped,
+    network: scoped ? pairNetwork.value.trim() : undefined,
+    address: address.value.trim(),
+    hostname: byId('pair-hostname').value.trim() || undefined,
+    onPending: () => render('Waiting for approval'),
+  });
+  pairCode.value = '';
+  return approved;
 }
 
 async function choosePendingCheckpoint(peer) {
@@ -382,7 +136,7 @@ async function approveOfflineResponse() {
   }
   const artifacts = JSON.parse(result);
   try {
-    return await openApprovedPeer(artifacts, offlineSession);
+    return await browserClient.openApprovedPeer(artifacts, offlineSession);
   } finally {
     offlineSession.free();
     offlineSession = undefined;
@@ -390,136 +144,10 @@ async function approveOfflineResponse() {
   }
 }
 
-// The SDK selects work and charges it to the member's round. This adapter
-// only supplies observed hints and executes the selected browser operations.
-async function recoverPeer(peer, trigger, plan = discoveryPlan, attemptedSource) {
-  ++preferredGeneration;
-  preferredResult = undefined;
-  memberRecovery ??= new BrowserMemberRecovery();
-  if (trigger === 'network') memberRecovery.network_changed();
-  const query = plan && JSON.parse(plan);
-  const known = JSON.parse(peer.recovery_hints());
-  const previous = relayLeases.get(peer);
-  // replace_discovered_paths installs one dial target at a time. Keep the
-  // original hints for the next round, but never cache a companion lease alias.
-  originalPathHints ??= { direct: known.direct, relay: previous ? null : known.relay };
-  const facts = {
-    lan: Boolean(query?.lan) && !attemptedSource,
-    publicLookup: Boolean(query?.kademlia) && attemptedSource !== 'public_dht',
-    demand: trigger === 'demand',
-    leaseRelay: previous?.incoming ? undefined : previous?.address,
-    lanEndpoints: [],
-    hintedEndpoints: attemptedSource ? [] : [...new Set([...originalPathHints.direct, ...known.direct])],
-    relayEndpoints: [...new Set([originalPathHints.relay, previous ? null : known.relay].filter(Boolean))],
-  };
-  const offered = new Map();
-  let failure;
-  try {
-    for (;;) {
-      const action = JSON.parse(memberRecovery.next_action(JSON.stringify(facts)));
-      switch (action.kind) {
-        case 'idle':
-          if (facts.demand) memberRecovery.demand_ended();
-          if (failure) setError(failure.message);
-          return null;
-        case 'queryLan':
-        case 'lookupPublic': {
-          const lan = action.kind === 'queryLan';
-          let hints;
-          try {
-            hints = await lookupEndpoints(JSON.stringify({ ...query, lan, kademlia: !lan }),
-              discoveryEndpoint, true, action.budgetMs);
-          } catch (error) {
-            if (!unavailableRoute(error)) throw error;
-            failure = error;
-            break;
-          }
-          if (lan) facts.lanEndpoints = hints.endpoints;
-          else facts.hintedEndpoints = [...new Set([...facts.hintedEndpoints, ...hints.endpoints])];
-          if (hints.relay) {
-            facts.relayEndpoints.push(hints.relay);
-            if (hints.lease) {
-              const old = offered.get(hints.relay);
-              if (old && old !== hints.lease) await releaseLease({ id: old });
-              offered.set(hints.relay, hints.lease);
-            }
-          }
-          break;
-        }
-        case 'handoffLease': {
-          let replacement;
-          try {
-            replacement = await relayControl('handoff', previous, action.budgetMs);
-          } catch (error) {
-            if (!unavailableRoute(error)) throw error;
-            failure = error;
-            break;
-          }
-          const { relay_address: relay, relay_lease_id: id } = replacement;
-          if (typeof relay !== 'string' || relay === previous.address
-              || !validLeaseId(id) || id === previous.id) {
-            throw Error('The companion did not replace the relay lease.');
-          }
-          facts.relayEndpoints.push(relay);
-          offered.set(relay, id);
-          break;
-        }
-        case 'dial': {
-          const deadline = performance.now() + action.budgetMs;
-          const relay = action.route === 'relay' ? action.endpoint : undefined;
-          await peer.replace_discovered_paths(JSON.stringify(relay ? [] : [action.endpoint]), relay);
-          let session;
-          try {
-            const remaining = Math.floor(deadline - performance.now());
-            if (remaining < 1) break;
-            session = await peer.connect_with_budget(remaining, offered.has(relay));
-          } catch (error) {
-            if (!JSON.parse(peer.snapshot()).path_recovery_needed) throw error;
-            failure = error;
-            break;
-          }
-          const id = offered.get(relay);
-          await rememberLease(peer, id, relay);
-          if (id) {
-            offered.delete(relay);
-            await refreshRelayLease(relayLeases.get(peer));
-          }
-          memberRecovery.path_succeeded();
-          return session;
-        }
-        default:
-          throw Error('Unknown member recovery action.');
-      }
-    }
-  } finally {
-    for (const id of offered.values()) await releaseLease({ id });
-  }
-}
-
-function refreshPreferredLan(peer) {
-  if (!discoveryPlan || typeof peer.set_preferred_member_endpoints !== 'function') return;
-  if (JSON.parse(peer.snapshot()).transport !== 'circuit-relay') {
-    preferredLanStarted = false;
-    return;
-  }
-  if (preferredLanStarted || lanRefresh) return;
-  const plan = JSON.parse(discoveryPlan);
-  if (!plan.lan) return;
-  preferredLanStarted = true;
-  const generation = ++preferredGeneration;
-  const lookup = lookupEndpoints(JSON.stringify({ ...plan, kademlia: false }), discoveryEndpoint, true)
-    .then(result => result.source === 'lan' ? result.endpoints : [])
-    .catch(() => [])
-    .then(endpoints => {
-      if (peer === vpn && generation === preferredGeneration) {
-        preferredResult = { peer, generation, endpoints, expires: performance.now() + 5_000 };
-      }
-    }).finally(() => {
-      if (lanRefresh !== lookup) return;
-      lanRefresh = undefined;
-      if (peer === vpn) wakeForeground();
-    });
-  lanRefresh = lookup;
+function recoverPeer(peer, trigger) {
+  return browserClient.recover(peer, trigger, discoveryPlan, {
+    onFailure: failure => setError(failure.message),
+  });
 }
 
 function incomingStatus() {
@@ -543,81 +171,29 @@ function updateIncomingStatus(session) {
   if (changed) render(incomingStatus());
 }
 
-function setIncomingChoices(configJson, session) {
+async function setIncomingChoices(peer) {
   const placeholder = new Option('Select a member', '', true, true);
   placeholder.disabled = true;
   incomingMember.replaceChildren(placeholder);
-  const { member_records: records } = JSON.parse(configJson).network;
-  const relay = reservedAddress.split('/p2p-circuit/')[0].split('/').at(-1);
-  const excluded = new Set([session.local_peer_id, session.remote_peer_id, relay]);
-  const now = Math.floor(Date.now() / 1000);
-  for (const { payload } of records ?? []) {
-    if (excluded.has(payload.member_peer) || payload.revoked
-        || !payload.roles?.includes('overlay_member')
-        || payload.issued_at_unix_seconds > now
-        || (payload.expires_at_unix_seconds != null && payload.expires_at_unix_seconds <= now)) continue;
-    excluded.add(payload.member_peer);
-    incomingMember.add(new Option(payload.member_peer, payload.member_peer));
+  for (const member of JSON.parse(await peer.eligible_incoming_relay_members())) {
+    incomingMember.add(new Option(member, member));
   }
 }
 
 async function driveForeground(peer, signal) {
   if (signal.aborted) return;
-  const incomingLease = relayLeases.get(peer);
-  if (incomingLease?.incoming && performance.now() >= incomingLease.checkAt) {
-    await peer.check_checkpoint_ingress();
-    incomingLease.checkAt = performance.now() + 1000;
-  }
+  const timeout = await browserClient.maintain(peer, {
+    plan: discoveryPlan,
+    signal,
+    wake: () => { if (peer === vpn) wakeForeground(); },
+    onPublicationFailure: () => { relayPublicationResult.hidden = true; },
+  });
   if (signal.aborted) return;
-  if (preferredResult?.peer === peer) {
-    const { generation, endpoints, expires } = preferredResult;
-    preferredResult = undefined;
-    peer.set_preferred_member_endpoints?.(generation,
-      JSON.stringify(performance.now() < expires ? endpoints : []));
-  }
-  refreshPreferredLan(peer);
-  let deadline = incomingLease?.incoming ? incomingLease.checkAt : Infinity;
   if (reservedAddress) {
-    const currentAddress = peer.relay_reservation_address();
-    if (!currentAddress) throw Error('The relay reservation is no longer available.');
+    if (!peer.relay_reservation_address()) throw Error('The relay reservation is no longer available.');
     updateIncomingStatus(JSON.parse(peer.snapshot()));
     if (checkpointCode?.update(peer)) render(incomingStatus());
-    const publication = relayPublication;
-    if (publication && performance.now() >= publication.nextAttempt) {
-      try {
-        await publishReservation(peer, publication.controller.signal);
-      } catch {
-        // Let the last signed value expire if the permit or alias is no longer valid.
-        if (relayPublication === publication) {
-          stopRelayPublication();
-          relayPublicationResult.hidden = true;
-        }
-      } finally {
-        publication.nextAttempt = performance.now() + PUBLICATION_INTERVAL;
-      }
-    }
-    if (relayPublication) deadline = Math.min(deadline, relayPublication.nextAttempt);
   }
-  if (signal.aborted) return;
-  const lease = relayLeases.get(peer);
-  if (lease && !lease.incoming) {
-    if (peer.can_release_discovery_relay?.()) {
-      void rememberLease(peer);
-    } else {
-      const { transport, authorized } = JSON.parse(peer.snapshot());
-      if (transport === 'circuit-relay' && authorized && !lease.refreshing) {
-        if (performance.now() >= lease.renewAt) {
-          lease.refreshing = refreshRelayLease(lease).catch(() => {}).finally(() => {
-            lease.refreshing = undefined;
-            if (peer === vpn && relayLeases.get(peer) === lease) wakeForeground();
-          });
-        } else {
-          deadline = Math.min(deadline, lease.renewAt);
-        }
-      }
-    }
-  }
-  const timeout = Number.isFinite(deadline) ? Math.max(1, Math.ceil(deadline - performance.now())) : undefined;
   await peer.wait_foreground(signal, Boolean(reservedAddress), timeout);
 }
 
@@ -716,10 +292,7 @@ function scheduleForeground() {
 document.addEventListener('visibilitychange', wakeForeground);
 window.addEventListener('online', () => {
   networkReturned = waitingForTraffic;
-  preferredLanStarted = false;
-  if (vpn) {
-    preferredResult = { peer: vpn, generation: ++preferredGeneration, endpoints: [], expires: 0 };
-  }
+  if (vpn) browserClient.networkChanged(vpn);
   wakeForeground();
 });
 
@@ -842,21 +415,14 @@ function setError(message = '') {
 }
 
 function discardPeer() {
-  stopRelayPublication();
   clearCheckpointInvitation();
   checkpointReservation = false;
   checkpointIssuedPeer = undefined;
   vpn?.free();
   vpn = undefined;
-  memberRecovery?.free();
-  memberRecovery = undefined;
-  originalPathHints = undefined;
   waitingForTraffic = false;
   networkReturned = false;
   discoveryPlan = undefined;
-  lanRefresh = undefined;
-  preferredResult = undefined;
-  preferredLanStarted = false;
   exportedConfig = undefined;
   exportCheckpoint = false;
   reservedAddress = undefined;
@@ -876,7 +442,7 @@ async function closePeer() {
   } catch (e) {
     if (error.hidden) setError(e.message);
   } finally {
-    if (peer) await rememberLease(peer);
+    await browserClient.forgetPeer(peer);
     discardPeer();
   }
 }
@@ -1037,15 +603,10 @@ publishRelay.addEventListener('click', async () => {
   render('Publishing relay address');
   try {
     await pauseForeground();
-    stopRelayPublication();
-    const publication = { controller: new AbortController(), nextAttempt: Infinity };
-    relayPublication = publication;
-    await publishReservation(vpn, publication.controller.signal);
-    publication.nextAttempt = performance.now() + PUBLICATION_INTERVAL;
+    await browserClient.startPublication(vpn);
     relayPublicationResult.textContent = 'Relay address published';
     relayPublicationResult.hidden = false;
   } catch (e) {
-    stopRelayPublication();
     setError(e.message);
   } finally {
     busy = false;
@@ -1136,7 +697,6 @@ byId('connect-form').addEventListener('submit', async event => {
   let candidate;
   const scopedListen = event.submitter === listenCheckpointScoped;
   const listen = event.submitter === listenRelay || scopedListen;
-  let pendingIngress;
   busy = true;
   setError();
   render(listen ? 'Reserving relay' : 'Connecting');
@@ -1164,13 +724,7 @@ byId('connect-form').addEventListener('submit', async event => {
       credentialPassphrase.value = '';
       const bundle = await file.text();
       if (scopedListen) {
-        const { prepareCheckpointIngress } = await import('./checkpoint-code.js');
-        const prepared = await prepareCheckpointIngress();
-        pendingIngress = { id: prepared.relay_lease_id };
-        candidate = await BrowserVpn.import_scoped_checkpoint_credentials(
-          bundle, passphrase, pendingIngress.id, prepared.relay_entrance, prepared.native_alias);
-        await rememberLease(candidate, pendingIngress.id, prepared.relay_entrance, true);
-        pendingIngress = undefined;
+        candidate = await browserClient.importScopedCheckpoint(bundle, passphrase);
       } else {
         candidate = await BrowserVpn.import_checkpoint_credentials(bundle, passphrase);
       }
@@ -1180,30 +734,11 @@ byId('connect-form').addEventListener('submit', async event => {
         throw Error('Select a peer config no larger than 4 MiB.');
       }
       configJson = await file.text();
-      const target = address.value.trim();
-      if (discoveryEndpoint && !target.startsWith('/')) {
-        plan = await BrowserVpn.authorized_discovery_query(configJson, target);
-        const resolution = await lookupEndpoints(plan);
-        const { endpoints, relay, lease } = resolution;
-        source = resolution.source;
-        try {
-          candidate = newBrowserPeer(configJson, endpoints, relay);
-        } catch (error) {
-          if (lease) await releaseLease({ id: lease });
-          throw error;
-        }
-        await rememberLease(candidate, lease, relay);
-        if (JSON.parse(candidate.snapshot()).remote_peer_id !== JSON.parse(plan).peer) {
-          throw Error('Local discovery returned the wrong peer.');
-        }
-      } else {
-        candidate = explicitBrowserPeer(configJson, target);
-      }
+      ({ candidate, plan, source } = await browserClient.createMember(configJson, address.value.trim()));
     }
-    const currentMemberPlan = () => !plan && discoveryEndpoint && enrollmentMode !== 'config'
-      ? candidate.member_discovery_query?.() : undefined;
+    const discover = enrollmentMode !== 'config';
     if (listen) {
-      reservedAddress = await candidate.reserve_relay();
+      const reservation = await candidate.reserve_relay();
       const session = JSON.parse(candidate.snapshot());
       checkpointReservation = !!session.checkpoint
         && typeof candidate.checkpoint_invitation === 'function';
@@ -1213,49 +748,34 @@ byId('connect-form').addEventListener('submit', async event => {
           peer => { checkpointIssuedPeer = peer; },
           () => setError('The checkpoint was saved, but the pairing response could not be delivered.'));
       }
-      if (configJson && !checkpointReservation && typeof candidate.allow_incoming_relay_member === 'function') {
-        setIncomingChoices(configJson, session);
-      }
+      if (configJson && !checkpointReservation) await setIncomingChoices(candidate);
+      reservedAddress = reservation;
       byId('peer-id').textContent = session.remote_peer_id;
       vpn = candidate;
       candidate = undefined;
       config.value = '';
       return;
     }
-    let result;
-    try {
-      result = await connectWithLease(candidate);
-    } catch (error) {
-      const managedPlan = plan ?? currentMemberPlan();
-      if (!managedPlan || !JSON.parse(candidate.snapshot()).path_recovery_needed) throw error;
-      result = await recoverPeer(candidate, 'demand', managedPlan, source);
-      if (!result) throw error;
-    }
-    memberRecovery ??= new BrowserMemberRecovery();
-    memberRecovery.path_succeeded();
+    const result = await browserClient.connectMember(candidate, { plan, discover, source });
     const session = JSON.parse(result);
     byId('peer-id').textContent = session.remote_peer_id;
-    vpn = candidate;
     // Checkpoint activation installs member authorization during connect.
-    discoveryPlan = plan ?? currentMemberPlan();
+    discoveryPlan = plan ?? (discover ? browserClient.memberPlan(candidate) : undefined);
     exportedConfig = pairedConfig;
     exportCheckpoint = !!session.checkpoint;
+    vpn = candidate;
     candidate = undefined;
     config.value = '';
   } catch (e) {
     setError(e.message);
   } finally {
-    if (pendingIngress) await releaseLease(pendingIngress);
     if (candidate) {
-      memberRecovery?.free();
-      memberRecovery = undefined;
-      originalPathHints = undefined;
       try {
         await candidate.close();
       } catch (e) {
         if (error.hidden) setError(e.message);
       } finally {
-        await rememberLease(candidate);
+        await browserClient.forgetPeer(candidate);
         candidate.free();
       }
     }
@@ -1270,7 +790,7 @@ disconnect.addEventListener('click', async () => {
   busy = true;
   setError();
   render('Disconnecting');
-  stopRelayPublication();
+  browserClient.stopPublication(vpn);
   try {
     await pauseForeground();
     await closePeer();
@@ -1344,16 +864,12 @@ byId('request-form').addEventListener('submit', async event => {
 
 try {
   if (!window.isSecureContext) throw Error('Open this page over HTTPS or loopback.');
-  const {
-    default: init, BrowserVpn: peer, BrowserPairing: enroll, BrowserMemberRecovery: recovery,
-    pairing_code_v1_scoped_locator: locateScoped, pairing_code_v2_global_locator: locate,
-  } = await import('./pkg/p2p_vpn_browser.js');
-  await init();
-  BrowserVpn = peer;
-  BrowserMemberRecovery = recovery;
-  BrowserPairing = enroll;
-  pairingLocator = locate;
-  pairingScopedLocator = locateScoped;
+  const bindings = await import('./pkg/p2p_vpn_browser.js');
+  await bindings.default();
+  ({ BrowserVpn, BrowserPairing } = bindings);
+  browserClient = new bindings.BrowserClient(bindings, {
+    discoveryEndpoint, pairingEndpoint, pairingLanEndpoint, advertisementEndpoint,
+  });
   loaded = true;
   render('Disconnected');
 } catch (e) {

@@ -4,38 +4,22 @@ const show = (id, visible) => { el(id).hidden = !visible; };
 const write = (id, text) => { el(id).textContent = text; };
 const modes = { create: 'invite-mode', scoped: 'scoped-mode', existing: 'existing-mode', join: 'join-mode' };
 const MAX_CONFIG_BYTES = 1024 * 1024;
-// Allow the companion's 15-second discovery budget plus HTTP overhead.
-const SCOPED_RESERVATION_TIMEOUT_MS = 18_000;
-let BrowserCodeInviter, BrowserPairing, BrowserVpn;
+let BrowserCodeInviter, BrowserPairing, browserClient;
 let joiner;
 let decision;
 let scopedLease;
 
 const onCompanion = location.protocol === 'http:' && location.hostname === '127.0.0.1';
 
-function companionPost(path, fields, options = {}) {
-  return fetch(path, {
-    method: 'POST', headers: { 'Content-Type': 'application/json' },
-    mode: 'same-origin', redirect: 'error', credentials: 'omit',
-    body: JSON.stringify(fields), ...options,
-  });
-}
-
-async function releaseScopedRelay(options = { signal: AbortSignal.timeout(3000) }) {
+async function releaseScopedRelay() {
   if (!scopedLease) return;
-  const lease = scopedLease;
+  const id = scopedLease;
   scopedLease = null;
-  await companionPost('/api/relay/release', { lease_id: lease }, options).catch(() => {});
+  await browserClient.releaseLease({ id });
 }
 
 async function prepareScopedRelay(relay) {
-  const response = await companionPost('/api/relay/inviter/reservation', relay ? { relay_peer: relay } : {},
-    { signal: AbortSignal.timeout(SCOPED_RESERVATION_TIMEOUT_MS) });
-  if (!response.ok) throw Error('Scoped relay unavailable');
-  const prepared = await response.json();
-  if (typeof prepared.relay_lease_id !== 'string' || !/^[A-Za-z0-9_-]{32}$/.test(prepared.relay_lease_id)) {
-    throw Error('Invalid scoped relay reply');
-  }
+  const prepared = await browserClient.prepareIngress({ relay });
   scopedLease = prepared.relay_lease_id;
   return prepared;
 }
@@ -86,7 +70,7 @@ function clearInvitation() {
 async function active(vpn, address, incoming) {
   try {
     state('Authorizing VPN');
-    const connection = JSON.parse(await (incoming ? vpn.accept_relay() : vpn.connect()));
+    const connection = JSON.parse(await (incoming ? vpn.accept_relay() : browserClient.connectMember(vpn)));
     if (!connection.ready || !connection.authorized || connection.transport !== 'circuit-relay'
         || (incoming && vpn.relay_reservation_address() !== address)) {
       throw Error('The relay did not authorize this VPN session');
@@ -101,6 +85,7 @@ async function active(vpn, address, incoming) {
   } finally {
     show('active', false);
     try { await vpn.close(); } catch { /* Drop the swarm even if close failed. */ }
+    await browserClient.forgetPeer(vpn);
     vpn.free();
   }
 }
@@ -111,7 +96,7 @@ el('reset').addEventListener('click', async () => {
   await releaseScopedRelay();
   location.reload();
 });
-window.addEventListener('pagehide', () => { void releaseScopedRelay({ keepalive: true }); });
+window.addEventListener('pagehide', () => { void releaseScopedRelay(); });
 for (const action of ['approve', 'deny']) {
   el(action).addEventListener('click', () => {
     // The bounded foreground drive owns the WASM handle until it returns.
@@ -394,12 +379,17 @@ el('join-form').addEventListener('submit', async event => {
   try {
     let vpn;
     {
-      const result = JSON.parse(await joiner.join_v2(code, peer, address, 300_000,
-        hostname || undefined, () => state('Waiting for inviter approval')));
+      const result = await browserClient.join({
+        code, address, hostname: hostname || undefined, pairing: joiner,
+        onPending: () => state('Waiting for inviter approval'),
+      });
       joiner.free();
       joiner = null;
-      if (result.kind !== 'legacy') throw Error('Not a legacy network');
-      vpn = BrowserVpn.with_relay(JSON.stringify(result.config), '', address);
+      if (result.checkpointApproval) {
+        try { await result.candidate.close(); } finally { result.candidate.free(); }
+        throw Error('Not a legacy network');
+      }
+      vpn = result.candidate;
     }
     show('join', false);
     await active(vpn, address, false);
@@ -419,9 +409,10 @@ el('join-form').addEventListener('submit', async event => {
 try {
   if (!window.isSecureContext) throw Error('Open this page over HTTPS or loopback.');
   const bindings = await import('./pkg/p2p_vpn_browser.js');
-  ({ BrowserCodeInviter, BrowserPairing, BrowserVpn } = bindings);
+  ({ BrowserCodeInviter, BrowserPairing } = bindings);
   if (typeof BrowserCodeInviter !== 'function') throw Error('Code invitations unavailable in this build.');
   await bindings.default();
+  browserClient = new bindings.BrowserClient(bindings);
   const mode = location.hash.slice(1);
   role(Object.hasOwn(modes, mode) ? mode : 'create');
   for (const id of [...Object.values(modes), 'reserve', 'join-request']) el(id).disabled = false;
