@@ -42,8 +42,8 @@ pub(super) fn is_test(name: &str) -> bool {
     matches!(name, TEST_NAME | ACCEPTOR_TEST_NAME) || native_quic(name)
 }
 
-pub(super) fn wait_for_reservation(temp: &Path) {
-    wait_event(temp, "b", 0, "relay_listen_address_ready", |_| true);
+pub(super) fn wait_for_reservation(temp: &Path, role: &str) {
+    wait_event(temp, role, 0, "relay_listen_address_ready", |_| true);
 }
 
 fn target(a: u32, b: u32, test: &str) -> (u32, &'static str, &'static str, &'static str) {

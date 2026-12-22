@@ -1299,7 +1299,7 @@ fn run_relay_orchestrator(test_name: &str) {
     wait_for_file(&temp_dir.join("ready-b"));
     wait_for_daemon_running(&temp_dir, "b");
     if relay_route_failback::is_test(test_name) {
-        relay_route_failback::wait_for_reservation(&temp_dir);
+        relay_route_failback::wait_for_reservation(&temp_dir, "b");
     }
     fs::write(&start_a, b"start").expect("write node A start file");
     wait_for_file(&temp_dir.join("ready-a"));
@@ -2074,6 +2074,7 @@ fn run_pairing_relay_orchestrator() {
     fs::write(&start_b, b"start").expect("write node B start file");
     wait_for_file_with_timeout(&temp_dir.join("ready-b"), Duration::from_secs(30));
     wait_for_daemon_running(&temp_dir, "b");
+    relay_route_failback::wait_for_reservation(&temp_dir, "b");
 
     let config_a_path = child_config_path(&temp_dir, "a");
     let joiner_config_path_arg = config_a_path.to_string_lossy().into_owned();
@@ -2111,6 +2112,7 @@ fn run_pairing_relay_orchestrator() {
 
     fs::write(&start_a, b"start").expect("write node A start file");
     wait_for_file(&temp_dir.join("ready-a"));
+    relay_route_failback::wait_for_reservation(&temp_dir, "a");
     wait_for_peer_ready(&temp_dir, "a");
     wait_for_peer_ready(&temp_dir, "b");
 
@@ -3685,10 +3687,15 @@ fn run_node_child_inner() {
         argument == public_discovery_default::TEST_NAME
             || cross_family_relay_namespace::is_test(&argument)
     });
-    if scoped_fixture {
-        let platform =
+    if scoped_fixture || is_pairing_relay_test_child() {
+        // Run recovery during reservation setup. The peerless inviter must
+        // also install a return route when it accepts the joiner.
+        let platform = if is_pairing_relay_test_child() {
+            runner::RuntimePlatform::new(device.into_packet_io(), runner::NativeTunRoutes)
+        } else {
             runner::RuntimePlatform::new(device.into_packet_io(), runner::PreconfiguredTunRoutes)
-                .with_installed_tun(runtime);
+        }
+        .with_installed_tun(runtime);
         fs::write(temp_dir.join(format!("ready-{role}")), "ready").expect("write ready file");
         tokio::runtime::Builder::new_multi_thread()
             .enable_all()
