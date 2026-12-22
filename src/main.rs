@@ -1,9 +1,9 @@
-#[cfg(unix)]
-use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
+#[cfg(all(unix, test))]
+use std::os::unix::fs::PermissionsExt as _;
 use std::{
     collections::{BTreeSet, HashSet},
     fs,
-    io::{self, Write as _},
+    io,
     net::{IpAddr, SocketAddr, UdpSocket},
     path::{Path, PathBuf},
     str::FromStr,
@@ -2260,30 +2260,7 @@ fn keygen(output: &Path, force: bool) -> Result<(), String> {
         return Ok(());
     }
 
-    if force {
-        match fs::remove_file(output) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => {
-                return Err(format!("failed to replace {}: {error}", output.display()));
-            }
-        }
-    }
-
-    let mut file = p2p_vpn::private_fs::create_private_file(output).map_err(|error| {
-        if error.kind() == std::io::ErrorKind::AlreadyExists {
-            format!(
-                "{} already exists; pass --force to replace it",
-                output.display()
-            )
-        } else {
-            format!("failed to create {}: {error}", output.display())
-        }
-    })?;
-    writeln!(file, "{}", identity.private_key)
-        .map_err(|error| format!("failed to write {}: {error}", output.display()))?;
-    file.sync_all()
-        .map_err(|error| format!("failed to sync {}: {error}", output.display()))?;
+    write_private_output(output, &identity.private_key, force)?;
 
     println!("wrote {}", output.display());
     println!("peer_id: {}", identity.peer_id);
@@ -2964,8 +2941,7 @@ fn init_config(args: InitConfigArgs) -> Result<(), String> {
     if args.output.to_string_lossy() == "-" {
         println!("{rendered}");
     } else {
-        write_output_file(&args.output, format!("{rendered}\n"))
-            .map_err(|error| format!("failed to write {}: {error}", args.output.display()))?;
+        write_private_output(&args.output, &rendered, args.force)?;
         println!("wrote {}", args.output.display());
         println!(
             "local peer: {}",
@@ -3014,8 +2990,7 @@ fn invite_export(
     if output.to_string_lossy() == "-" {
         println!("{rendered}");
     } else {
-        write_output_file(output, format!("{rendered}\n"))
-            .map_err(|error| format!("failed to write {}: {error}", output.display()))?;
+        write_private_output(output, &rendered, force)?;
         println!("wrote {}", output.display());
         println!("invite network: {}", invite.payload.network_name);
         println!("inviter peer: {}", invite.payload.inviter_peer);
@@ -3063,8 +3038,7 @@ fn invite_import(args: InviteImportArgs) -> Result<(), String> {
     if args.output.to_string_lossy() == "-" {
         println!("{rendered}");
     } else {
-        write_output_file(&args.output, format!("{rendered}\n"))
-            .map_err(|error| format!("failed to write {}: {error}", args.output.display()))?;
+        write_private_output(&args.output, &rendered, args.force)?;
         println!("wrote {}", args.output.display());
         println!(
             "local peer: {}",
@@ -3640,8 +3614,7 @@ fn pair_offer(args: PairOfferArgs) -> Result<(), String> {
     if args.output.to_string_lossy() == "-" {
         println!("{uri}");
     } else {
-        write_output_file(&args.output, format!("{uri}\n"))
-            .map_err(|error| format!("failed to write {}: {error}", args.output.display()))?;
+        write_private_output(&args.output, &uri, args.force)?;
         println!("wrote {}", args.output.display());
         println!("pairing network: {}", offer.payload.network_name);
         println!("inviter peer: {}", offer.payload.inviter_peer);
@@ -4029,8 +4002,7 @@ fn write_pairing_config(
     } else if output.to_string_lossy() == "-" {
         println!("{rendered}");
     } else {
-        write_output_file(output, format!("{rendered}\n"))
-            .map_err(|error| format!("failed to write {}: {error}", output.display()))?;
+        write_private_output(output, &rendered, nixos.force)?;
         println!("wrote {}", output.display());
         println!(
             "local peer: {}",
@@ -4135,46 +4107,28 @@ fn write_pairing_nixos_secret_files(
     })
 }
 
-#[cfg(unix)]
 fn ensure_private_directory(path: &Path) -> Result<(), String> {
-    match fs::symlink_metadata(path) {
-        Ok(metadata) => {
-            if !metadata.is_dir() || metadata.file_type().is_symlink() {
-                return Err(format!(
-                    "paired-key directory must be a real directory: {}",
-                    path.display()
-                ));
-            }
-            {
-                let mode = metadata.permissions().mode() & 0o777;
-                if mode & 0o077 != 0 {
-                    return Err(format!(
-                        "paired-key directory {} has mode {mode:04o}; use an owner-only directory",
-                        path.display()
-                    ));
-                }
-            }
-            Ok(())
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            let mut builder = fs::DirBuilder::new();
-            builder.recursive(true).mode(0o700);
-            builder
-                .create(path)
-                .map_err(|error| format!("failed to create {}: {error}", path.display()))?;
-            fs::set_permissions(path, fs::Permissions::from_mode(0o700))
-                .map_err(|error| format!("failed to chmod {}: {error}", path.display()))
-        }
-        Err(error) => Err(format!(
-            "failed to inspect paired-key directory {}: {error}",
-            path.display()
-        )),
-    }
+    p2p_vpn::private_fs::ensure_private_directory(path)
+        .map_err(|error| format!("paired-key directory {}: {error}", path.display()))
 }
 
-#[cfg(windows)]
-fn ensure_private_directory(path: &Path) -> Result<(), String> {
-    p2p_vpn::private_fs::ensure_private_directory(path).map_err(|e| e.to_string())
+fn write_private_output(path: &Path, value: &str, force: bool) -> Result<(), String> {
+    use p2p_vpn::private_fs::{PrivateWrite, write_private};
+    let mode = if force {
+        PrivateWrite::Replace
+    } else {
+        PrivateWrite::CreateNew
+    };
+    write_private(path, format!("{value}\n").as_bytes(), mode).map_err(|error| {
+        if error.kind() == io::ErrorKind::AlreadyExists {
+            format!(
+                "{} already exists; pass --force to replace it",
+                path.display()
+            )
+        } else {
+            format!("failed to write {}: {error}", path.display())
+        }
+    })
 }
 
 fn write_secret_file(path: &Path, value: &str, force: bool) -> Result<(), String> {
@@ -4189,86 +4143,20 @@ fn write_secret_file(path: &Path, value: &str, force: bool) -> Result<(), String
                 path.display()
             ));
         }
-        let mut file = p2p_vpn::private_fs::create_private_file(path)
-            .map_err(|error| format!("failed to create {}: {error}", path.display()))?;
-        if let Err(error) = file.write_all(format!("{value}\n").as_bytes()) {
-            drop(file);
-            let _ = fs::remove_file(path);
-            return Err(format!("failed to write {}: {error}", path.display()));
-        }
-        println!("wrote {}", path.display());
-        return Ok(());
     }
-
-    let file_name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .ok_or_else(|| format!("{} has no UTF-8 file name", path.display()))?;
-    let mut temporary = None;
-    for attempt in 0..100_u8 {
-        let candidate =
-            path.with_file_name(format!(".{file_name}.{}.{}", std::process::id(), attempt));
-        match p2p_vpn::private_fs::create_private_file(&candidate) {
-            Ok(file) => {
-                temporary = Some((candidate, file));
-                break;
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(error) => {
-                return Err(format!("failed to create {}: {error}", candidate.display()));
-            }
-        }
-    }
-    let (temporary_path, mut file) = temporary.ok_or_else(|| {
-        format!(
-            "failed to create a temporary secret next to {}",
-            path.display()
-        )
-    })?;
-    if let Err(error) = file.write_all(format!("{value}\n").as_bytes()) {
-        let _ = fs::remove_file(&temporary_path);
-        return Err(format!("failed to write {}: {error}", path.display()));
-    }
-    drop(file);
-    if let Err(error) = fs::rename(&temporary_path, path) {
-        let _ = fs::remove_file(&temporary_path);
-        return Err(format!("failed to replace {}: {error}", path.display()));
-    }
+    write_private_output(path, value, force)?;
     println!("wrote {}", path.display());
     Ok(())
 }
 
 fn read_private_secret_file(path: &Path) -> Result<Option<String>, String> {
-    let metadata = match fs::symlink_metadata(path) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => {
-            return Err(format!(
-                "failed to inspect secret file {}: {error}",
-                path.display()
-            ));
-        }
-    };
-    if !metadata.is_file() || metadata.file_type().is_symlink() {
-        return Err(format!(
-            "secret file must be a regular file: {}",
-            path.display()
-        ));
-    }
-    #[cfg(windows)]
-    p2p_vpn::private_fs::validate_private(path).map_err(|e| e.to_string())?;
-    #[cfg(unix)]
-    {
-        let mode = metadata.permissions().mode() & 0o777;
-        if mode & 0o077 != 0 {
-            return Err(format!(
-                "secret file {} has mode {mode:04o}; use an owner-only file",
-                path.display()
-            ));
-        }
-    }
-    fs::read_to_string(path)
-        .map(Some)
+    p2p_vpn::private_fs::read_private(path)
+        .and_then(|bytes| {
+            bytes
+                .map(String::from_utf8)
+                .transpose()
+                .map_err(io::Error::other)
+        })
         .map_err(|error| format!("failed to read {}: {error}", path.display()))
 }
 
@@ -7983,8 +7871,7 @@ fn write_config_output(config: &Config, output: &Path, force: bool) -> Result<()
     if output.to_string_lossy() == "-" {
         println!("{rendered}");
     } else {
-        write_output_file(output, format!("{rendered}\n"))
-            .map_err(|error| format!("failed to write {}: {error}", output.display()))?;
+        write_private_output(output, &rendered, force)?;
         println!("wrote {}", output.display());
         println!(
             "local peer: {}",
@@ -15332,6 +15219,38 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn generated_and_replaced_configs_keep_identity_private() {
+        let output = temp_config_path("p2p-vpn-private-config");
+        let relay = NodeIdentity::generate_ed25519().expect("relay");
+        let address = format!("/ip4/127.0.0.1/tcp/4002/p2p/{}", relay.peer_id);
+        let endpoint = relay_candidate_endpoint_arg(&address).expect("relay address");
+        init_config(public_relay_config_args(output.clone(), endpoint, false)).unwrap();
+        let mode = || fs::metadata(&output).unwrap().permissions().mode() & 0o777;
+        let config = Config::load(&output).unwrap();
+        assert!(config.network.private_key.is_some());
+        let created = mode();
+
+        fs::write(&output, b"previous").unwrap();
+        fs::set_permissions(&output, fs::Permissions::from_mode(0o644)).unwrap();
+        let previous = output.with_extension("previous");
+        fs::hard_link(&output, &previous).unwrap();
+        let options = PairingNixosOutputOptions {
+            force: true,
+            ..Default::default()
+        };
+        write_pairing_config(&config, &output, options, &relay.peer_id).unwrap();
+        let replaced = mode();
+        let untouched = fs::read(&previous).unwrap();
+        let loaded = Config::load(&output).unwrap();
+        fs::remove_file(previous).unwrap();
+        fs::remove_file(output).unwrap();
+        assert_eq!(loaded.network.private_key, config.network.private_key);
+        assert_eq!((created, replaced), (0o600, 0o600));
+        assert_eq!(untouched, b"previous");
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn paired_secret_replacement_does_not_follow_symlinks() {
         let output = temp_config_path("p2p-vpn-paired-secret");
         let victim = temp_config_path("p2p-vpn-paired-secret-victim");
@@ -18506,24 +18425,7 @@ fn write_output_file(path: &Path, bytes: impl AsRef<[u8]>) -> io::Result<()> {
     }
     #[cfg(windows)]
     {
-        static OUTPUT_NONCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let candidate = path.with_file_name(format!(
-            ".{}.{}.{}",
-            path.file_name()
-                .ok_or_else(|| io::Error::other("output has no file name"))?
-                .to_string_lossy(),
-            std::process::id(),
-            OUTPUT_NONCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        ));
-        let mut file = p2p_vpn::private_fs::create_private_file(&candidate)?;
-        let result = file
-            .write_all(bytes.as_ref())
-            .and_then(|()| file.sync_all());
-        drop(file);
-        if let Err(error) = result.and_then(|()| fs::rename(&candidate, path)) {
-            let _ = fs::remove_file(&candidate);
-            return Err(error);
-        }
-        Ok(())
+        use p2p_vpn::private_fs::{PrivateWrite, write_private};
+        write_private(path, bytes.as_ref(), PrivateWrite::Replace)
     }
 }
