@@ -1,7 +1,6 @@
 #[cfg(all(unix, test))]
 use std::os::unix::fs::PermissionsExt as _;
 use std::{
-    collections::HashSet,
     fs, io,
     net::{IpAddr, SocketAddr, UdpSocket},
     path::{Path, PathBuf},
@@ -9,14 +8,13 @@ use std::{
     time::{Duration, Instant},
 };
 
-use base64::{Engine as _, engine::general_purpose::STANDARD};
 use clap::{Args as ClapArgs, CommandFactory as _, Parser, Subcommand, ValueEnum};
 use clap_complete::Shell;
+#[cfg(test)]
 use futures::StreamExt as _;
-use libp2p::{
-    Multiaddr, PeerId as Libp2pPeerId, kad, mdns, multiaddr::Protocol, request_response::Message,
-    swarm::SwarmEvent,
-};
+use libp2p::PeerId as Libp2pPeerId;
+#[cfg(test)]
+use libp2p::{Multiaddr, kad, multiaddr::Protocol, request_response::Message, swarm::SwarmEvent};
 use p2p_vpn::{
     OVERLAY_FRAGMENTATION_POLICY_LINE, PathKind, PeerId,
     config::{
@@ -46,7 +44,7 @@ use p2p_vpn::{
     pairing::{
         DEFAULT_PAIRING_EXPIRES_IN_SECONDS, PairingConfigOptions, PairingError, PairingOffer,
         PairingOfferOptions, PairingRequestOptions, PairingResponse,
-        build_named_pairing_request_at, export_discovery_only_pairing_offer, export_pairing_offer,
+        export_discovery_only_pairing_offer, export_pairing_offer,
         import_pairing_response_config_at,
     },
     queue::QueueStats,
@@ -71,8 +69,10 @@ use p2p_vpn::{
         dns::{DnsLookupType, DnsRuntime, MAX_DNS_CONTROL_LIST_LIMIT},
         forward::session_id_for_peer,
         membership_migration::MembershipMigrationRequest,
-        p2p::{BehaviourEvent, HostConfig, build_node},
         packet_plane::{PACKET_PLANE_DATAGRAM_OVERHEAD_LEN, PACKET_PLANE_MAX_PAYLOAD_LEN},
+        pairing_accept::{
+            PairingAcceptEvent, PairingAcceptOptions, accept_pairing_offer, pairing_offer_discovery,
+        },
         pairing_sessions::fresh_pairing_operation_id,
         remote::{RemotePeerStatus, query_peer_status},
         runner::{self, ShutdownReason},
@@ -83,7 +83,10 @@ use p2p_vpn::{
 };
 
 #[cfg(test)]
-use p2p_vpn::membership::issue_membership_record_for_subject_at;
+use p2p_vpn::{
+    membership::issue_membership_record_for_subject_at,
+    runtime::p2p::{BehaviourEvent, HostConfig, build_node},
+};
 use serde::{Deserialize, Serialize};
 
 const RELAY_CHECK_CAPPED_INPUT_LIMIT: usize = 256;
@@ -3556,13 +3559,8 @@ fn pair_inspect(args: &PairInspectArgs) -> Result<(), String> {
         }
         Err(error) => return Err(format!("failed to verify pairing offer: {error:?}")),
     };
-    let inviter_peer = offer
-        .payload
-        .inviter_peer
-        .parse::<Libp2pPeerId>()
-        .map_err(|error| format!("invalid inviter peer in offer: {error:?}"))?;
-    let inviter_addresses = pairing_inviter_addresses(&offer, inviter_peer)?;
-    let bootstrap_peers = pairing_bootstrap_peers(&offer)?;
+    let discovery = pairing_offer_discovery(&offer)
+        .map_err(|error| format!("invalid discovery hints in pairing offer: {error:?}"))?;
     let seconds_remaining = offer
         .payload
         .expires_at_unix_seconds
@@ -3583,15 +3581,15 @@ fn pair_inspect(args: &PairInspectArgs) -> Result<(), String> {
             "no"
         }
     );
-    println!("inviter address hints: {}", inviter_addresses.len());
-    for (_, address) in &inviter_addresses {
+    println!("inviter address hints: {}", discovery.inviter_addresses.len());
+    for address in &discovery.inviter_addresses {
         println!("inviter address: {address}");
     }
     println!(
         "relay reservation hints: {}",
         offer.payload.relay_reservations.len()
     );
-    println!("bootstrap peers: {}", bootstrap_peers.len());
+    println!("bootstrap peers: {}", discovery.bootstrap_peers.len());
     println!("mdns: {}", enabled_label(offer.payload.discovery.mdns));
     println!(
         "kademlia: {}",
@@ -3697,17 +3695,23 @@ async fn pair_accept(args: PairAcceptArgs) -> Result<(), String> {
     }
 
     let requested_vpn_ip = pairing_requested_vpn_ip(&identity, args.vpn_ip.as_deref())?;
-    let response = live_pair_accept(
+    let response = accept_pairing_offer(
         &offer,
-        identity.clone(),
-        args.mtu,
-        args.timeout_seconds,
-        args.hostname.as_deref(),
-        Some(requested_vpn_ip),
-        local_routes.clone(),
+        PairingAcceptOptions {
+            request: PairingRequestOptions {
+                identity: identity.clone(),
+                requested_vpn_ip: Some(requested_vpn_ip),
+                requested_routes: local_routes.clone(),
+            },
+            requested_hostname: args.hostname,
+            mtu: args.mtu,
+            timeout: Duration::from_secs(args.timeout_seconds.max(1)),
+        },
+        report_pairing_accept,
     )
     .await
-    .map_err(|error| format!("live pairing exchange failed: {error}"))?;
+    .map_err(|error| format!("live pairing exchange failed: {error}"))?
+    .response;
     let config = import_pairing_response_config_at(
         &offer,
         &response,
@@ -4577,719 +4581,16 @@ fn pairing_requested_vpn_ip(
     Ok(builtin_ipv4(PeerId::from_libp2p(peer)).to_string())
 }
 
-#[allow(clippy::too_many_lines)]
-async fn live_pair_accept(
-    offer: &PairingOffer,
-    identity: NodeIdentity,
-    mtu: u16,
-    timeout_seconds: u64,
-    requested_hostname: Option<&str>,
-    requested_vpn_ip: Option<String>,
-    requested_routes: Vec<RouteConfig>,
-) -> Result<PairingResponse, String> {
-    let inviter_peer = offer
-        .payload
-        .inviter_peer
-        .parse::<Libp2pPeerId>()
-        .map_err(|error| format!("invalid inviter peer in offer: {error:?}"))?;
-    let known_peers = pairing_inviter_addresses(offer, inviter_peer)?;
-    let offer_dial_addresses = known_peers
-        .iter()
-        .filter_map(|(_, address)| pairing_dial_address(inviter_peer, address.clone()))
-        .collect::<Vec<_>>();
-    let bootstrap_peers = pairing_bootstrap_peers(offer)?;
-    let mut diagnostics = PairingAcceptDiagnostics::new(&known_peers, bootstrap_peers.len());
-    let mut dialed_inviter_addresses = HashSet::new();
-    let mut node = build_node(&HostConfig {
-        identity: identity.clone(),
-        network_name: offer.payload.network_name.clone(),
-        membership_tag: None,
-        mtu,
-        max_concurrent_control_streams: 16,
-        max_concurrent_packet_streams: 16,
-        listen_addresses: Vec::new(),
-        external_addresses: Vec::new(),
-        bootstrap_peers,
-        known_peers: known_peers.clone(),
-        relay_reservations: Vec::new(),
-        relay_server: false,
-        relay_resources: RelayResourceConfig::default(),
-        resources: ResourceConfig::default(),
-        discovery: offer.payload.discovery.clone(),
-    })
-    .map_err(|error| format!("failed to start pairing libp2p node: {error:?}"))?;
-    start_pairing_discovery_queries(&mut node, offer, inviter_peer, &mut diagnostics);
-    dial_pairing_inviter_addresses(
-        &mut node,
-        inviter_peer,
-        known_peers.iter().map(|(_, address)| address.clone()),
-        &mut dialed_inviter_addresses,
-        &mut diagnostics,
-        PairingDiscoveredAddressSource::Offer,
-    );
-    let request = build_named_pairing_request_at(
-        offer,
-        PairingRequestOptions {
-            identity,
-            requested_vpn_ip,
-            requested_routes,
-        },
-        requested_hostname,
-        current_unix_seconds_lossy(),
-    )
-    .map_err(|error| format!("failed to build pairing request: {error:?}"))?;
-    diagnostics.record_request_attempt();
-    let request_id = node
-        .swarm
-        .behaviour_mut()
-        .pairing
-        .send_request(&inviter_peer, request.clone());
-    let timeout = Duration::from_secs(timeout_seconds.max(1));
-
-    tokio::time::timeout(timeout, async {
-        let mut request_id = request_id;
-        loop {
-            match node.swarm.select_next_some().await {
-                SwarmEvent::Behaviour(BehaviourEvent::Pairing(
-                    libp2p::request_response::Event::Message {
-                        message:
-                            Message::Response {
-                                request_id: received_request_id,
-                                response,
-                            },
-                        ..
-                    },
-                )) if received_request_id == request_id => return Ok(response),
-                SwarmEvent::Behaviour(BehaviourEvent::Pairing(
-                    libp2p::request_response::Event::OutboundFailure {
-                        request_id: failed_request_id,
-                        error,
-                        ..
-                    },
-                )) if failed_request_id == request_id => {
-                    diagnostics.record_outbound_failure(&error);
-                    eprintln!(
-                        "pairing request failed, retrying: {}",
-                        diagnostics
-                            .last_outbound_failure
-                            .as_deref()
-                            .unwrap_or("unknown error")
-                    );
-                    tokio::time::sleep(Duration::from_millis(250)).await;
-                    redial_pairing_offer_addresses(
-                        &mut node,
-                        inviter_peer,
-                        &offer_dial_addresses,
-                        &mut dialed_inviter_addresses,
-                        &mut diagnostics,
-                    );
-                    diagnostics.record_request_attempt();
-                    request_id = node
-                        .swarm
-                        .behaviour_mut()
-                        .pairing
-                        .send_request(&inviter_peer, request.clone());
-                }
-                SwarmEvent::OutgoingConnectionError { peer_id, error, .. } => {
-                    diagnostics.record_dial_error(peer_id.as_ref(), &error);
-                    eprintln!(
-                        "pairing dial error: {}",
-                        diagnostics
-                            .last_dial_error
-                            .as_deref()
-                            .unwrap_or("unknown error")
-                    );
-                }
-                SwarmEvent::Behaviour(BehaviourEvent::Mdns(mdns::Event::Discovered(peers)))
-                    if offer.payload.discovery.mdns =>
-                {
-                    for (peer, address) in peers {
-                        if peer == inviter_peer {
-                            dial_pairing_inviter_addresses(
-                                &mut node,
-                                inviter_peer,
-                                std::iter::once(address),
-                                &mut dialed_inviter_addresses,
-                                &mut diagnostics,
-                                PairingDiscoveredAddressSource::Mdns,
-                            );
-                        }
-                    }
-                }
-                SwarmEvent::Behaviour(BehaviourEvent::Kad(event))
-                    if offer.payload.discovery.kademlia =>
-                {
-                    handle_pairing_kademlia_event(
-                        &mut node,
-                        offer,
-                        inviter_peer,
-                        event,
-                        &mut dialed_inviter_addresses,
-                        &mut diagnostics,
-                    );
-                }
-                _ => {}
-            }
-        }
-    })
-    .await
-    .map_err(|_| diagnostics.timeout_error(timeout_seconds))?
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum PairingDiscoveredAddressSource {
-    Offer,
-    Mdns,
-    KademliaClosestPeer,
-    KademliaPeerRecord,
-}
-
-impl PairingDiscoveredAddressSource {
-    const fn as_str(self) -> &'static str {
-        match self {
-            Self::Offer => "offer",
-            Self::Mdns => "mdns",
-            Self::KademliaClosestPeer => "kademlia_closest_peer",
-            Self::KademliaPeerRecord => "kademlia_peer_record",
-        }
-    }
-}
-
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-struct PairingAcceptDiagnostics {
-    inviter_address_hints: usize,
-    relayed_inviter_address_hints: usize,
-    bootstrap_peers: usize,
-    discovery_queries: u64,
-    discovery_query_failures: u64,
-    discovered_inviter_addresses: u64,
-    mdns_inviter_addresses: u64,
-    kademlia_inviter_addresses: u64,
-    kademlia_provider_results: u64,
-    ignored_kademlia_providers: u64,
-    request_attempts: u64,
-    outbound_failures: u64,
-    dial_errors: u64,
-    relayed_dial_start_failures: u64,
-    last_outbound_failure: Option<String>,
-    last_dial_error: Option<String>,
-    last_relayed_dial_error: Option<String>,
-    last_discovery_failure: Option<String>,
-}
-
-impl PairingAcceptDiagnostics {
-    fn new(known_peers: &[(Libp2pPeerId, Multiaddr)], bootstrap_peers: usize) -> Self {
-        Self {
-            inviter_address_hints: known_peers.len(),
-            relayed_inviter_address_hints: known_peers
-                .iter()
-                .filter(|(_, address)| {
-                    address
-                        .iter()
-                        .any(|protocol| matches!(protocol, libp2p::multiaddr::Protocol::P2pCircuit))
-                })
-                .count(),
-            bootstrap_peers,
-            ..Self::default()
-        }
-    }
-
-    fn record_request_attempt(&mut self) {
-        self.request_attempts = self.request_attempts.saturating_add(1);
-    }
-
-    fn record_discovery_query(&mut self) {
-        self.discovery_queries = self.discovery_queries.saturating_add(1);
-    }
-
-    fn record_discovery_query_start<T, E: std::fmt::Debug>(&mut self, result: Result<T, E>) {
-        match result {
-            Ok(_) => self.record_discovery_query(),
-            Err(error) => self.record_discovery_query_failure(&error),
-        }
-    }
-
-    fn record_discovery_query_failure<E: std::fmt::Debug>(&mut self, error: &E) {
-        self.discovery_query_failures = self.discovery_query_failures.saturating_add(1);
-        self.last_discovery_failure = Some(short_diagnostic_error(error));
-    }
-
-    fn record_kademlia_provider_result(&mut self, provider_count: usize) {
-        self.kademlia_provider_results = self
-            .kademlia_provider_results
-            .saturating_add(u64::try_from(provider_count).unwrap_or(u64::MAX));
-    }
-
-    fn record_ignored_kademlia_provider(&mut self) {
-        self.ignored_kademlia_providers = self.ignored_kademlia_providers.saturating_add(1);
-    }
-
-    fn record_discovered_inviter_address(&mut self, source: PairingDiscoveredAddressSource) {
-        self.discovered_inviter_addresses = self.discovered_inviter_addresses.saturating_add(1);
-        match source {
-            PairingDiscoveredAddressSource::Offer => {}
-            PairingDiscoveredAddressSource::Mdns => {
-                self.mdns_inviter_addresses = self.mdns_inviter_addresses.saturating_add(1);
-            }
-            PairingDiscoveredAddressSource::KademliaClosestPeer
-            | PairingDiscoveredAddressSource::KademliaPeerRecord => {
-                self.kademlia_inviter_addresses = self.kademlia_inviter_addresses.saturating_add(1);
-            }
-        }
-    }
-
-    fn record_outbound_failure<E: std::fmt::Debug>(&mut self, error: &E) {
-        self.outbound_failures = self.outbound_failures.saturating_add(1);
-        self.last_outbound_failure = Some(short_diagnostic_error(error));
-    }
-
-    fn record_dial_error<E: std::fmt::Debug>(&mut self, peer_id: Option<&Libp2pPeerId>, error: &E) {
-        self.dial_errors = self.dial_errors.saturating_add(1);
-        let peer = peer_id.map_or_else(|| "unknown peer".to_owned(), ToString::to_string);
-        self.last_dial_error = Some(format!("{peer}: {}", short_diagnostic_error(error)));
-    }
-
-    fn record_relayed_dial_start_failure<E: std::fmt::Debug>(&mut self, error: &E) {
-        self.relayed_dial_start_failures = self.relayed_dial_start_failures.saturating_add(1);
-        self.last_relayed_dial_error = Some(short_diagnostic_error(error));
-    }
-
-    fn timeout_error(&self, timeout_seconds: u64) -> String {
-        format!(
-            "timed out after {timeout_seconds} seconds; pairing diagnostics: {}",
-            self.summary()
-        )
-    }
-
-    fn summary(&self) -> String {
-        let mut parts = vec![
-            format!("inviter_hints={}", self.inviter_address_hints),
-            format!(
-                "relayed_inviter_hints={}",
-                self.relayed_inviter_address_hints
-            ),
-            format!("bootstrap_peers={}", self.bootstrap_peers),
-            format!("discovery_queries={}", self.discovery_queries),
-            format!("discovery_query_failures={}", self.discovery_query_failures),
-            format!(
-                "discovered_inviter_addresses={}",
-                self.discovered_inviter_addresses
-            ),
-            format!("mdns_inviter_addresses={}", self.mdns_inviter_addresses),
-            format!(
-                "kademlia_inviter_addresses={}",
-                self.kademlia_inviter_addresses
-            ),
-            format!(
-                "kademlia_provider_results={}",
-                self.kademlia_provider_results
-            ),
-            format!(
-                "ignored_kademlia_providers={}",
-                self.ignored_kademlia_providers
-            ),
-            format!("request_attempts={}", self.request_attempts),
-            format!("outbound_failures={}", self.outbound_failures),
-            format!("dial_errors={}", self.dial_errors),
-            format!(
-                "relayed_dial_start_failures={}",
-                self.relayed_dial_start_failures
-            ),
-        ];
-        if let Some(error) = &self.last_outbound_failure {
-            parts.push(format!("last_outbound_failure={error}"));
-        }
-        if let Some(error) = &self.last_dial_error {
-            parts.push(format!("last_dial_error={error}"));
-        }
-        if let Some(error) = &self.last_relayed_dial_error {
-            parts.push(format!("last_relayed_dial_error={error}"));
-        }
-        if let Some(error) = &self.last_discovery_failure {
-            parts.push(format!("last_discovery_failure={error}"));
-        }
-
-        parts.join(" ")
-    }
-}
-
-fn start_pairing_discovery_queries(
-    node: &mut p2p_vpn::runtime::p2p::P2pNode,
-    offer: &PairingOffer,
-    inviter_peer: Libp2pPeerId,
-    diagnostics: &mut PairingAcceptDiagnostics,
-) {
-    if !offer.payload.discovery.kademlia {
-        return;
-    }
-
-    if let Some(rendezvous_key) = node.kademlia_rendezvous_key.clone() {
-        diagnostics.record_discovery_query_start(
-            node.swarm
-                .behaviour_mut()
-                .kad
-                .try_get_providers(rendezvous_key),
-        );
-    }
-
-    diagnostics.record_discovery_query_start(node.swarm.behaviour_mut().kad.try_get_record(
-        p2p_vpn::runtime::p2p::kademlia_peer_addresses_key(
-            &offer.payload.network_name,
-            None,
-            inviter_peer,
-        ),
-    ));
-
-    diagnostics.record_discovery_query_start(
-        node.swarm
-            .behaviour_mut()
-            .kad
-            .try_get_closest_peers(inviter_peer),
-    );
-
-    match node
-        .swarm
-        .behaviour_mut()
-        .kad
-        .try_start_query(kad::Behaviour::bootstrap)
-    {
-        Ok(result) => diagnostics.record_discovery_query_start(result),
-        Err(error) => diagnostics.record_discovery_query_failure(&error),
-    }
-}
-
-fn handle_pairing_kademlia_event(
-    node: &mut p2p_vpn::runtime::p2p::P2pNode,
-    offer: &PairingOffer,
-    inviter_peer: Libp2pPeerId,
-    event: kad::Event,
-    dialed_inviter_addresses: &mut HashSet<Multiaddr>,
-    diagnostics: &mut PairingAcceptDiagnostics,
-) {
+fn report_pairing_accept(event: PairingAcceptEvent<'_>) {
     match event {
-        kad::Event::OutboundQueryProgressed { result, .. } => {
-            handle_pairing_kademlia_query_result(
-                node,
-                offer,
-                inviter_peer,
-                result,
-                dialed_inviter_addresses,
-                diagnostics,
-            );
+        PairingAcceptEvent::RequestRetry(error) => {
+            eprintln!("pairing request failed, retrying: {error}");
         }
-        kad::Event::RoutingUpdated {
-            peer, addresses, ..
-        } if peer == inviter_peer => {
-            dial_pairing_inviter_addresses(
-                node,
-                inviter_peer,
-                addresses.into_vec(),
-                dialed_inviter_addresses,
-                diagnostics,
-                PairingDiscoveredAddressSource::KademliaClosestPeer,
-            );
-        }
-        _ => {}
-    }
-}
-
-fn handle_pairing_kademlia_query_result(
-    node: &mut p2p_vpn::runtime::p2p::P2pNode,
-    offer: &PairingOffer,
-    inviter_peer: Libp2pPeerId,
-    result: kad::QueryResult,
-    dialed_inviter_addresses: &mut HashSet<Multiaddr>,
-    diagnostics: &mut PairingAcceptDiagnostics,
-) {
-    match result {
-        kad::QueryResult::GetProviders(Ok(kad::GetProvidersOk::FoundProviders {
-            providers,
-            ..
-        })) => {
-            diagnostics.record_kademlia_provider_result(providers.len());
-            for provider in providers {
-                if provider == inviter_peer {
-                    diagnostics.record_discovery_query_start(
-                        node.swarm
-                            .behaviour_mut()
-                            .kad
-                            .try_get_closest_peers(provider),
-                    );
-                } else {
-                    diagnostics.record_ignored_kademlia_provider();
-                }
-            }
-        }
-        kad::QueryResult::GetClosestPeers(
-            Ok(kad::GetClosestPeersOk { peers, .. })
-            | Err(kad::GetClosestPeersError::Timeout { peers, .. }),
-        ) => {
-            for peer in peers {
-                if peer.peer_id == inviter_peer {
-                    dial_pairing_inviter_addresses(
-                        node,
-                        inviter_peer,
-                        peer.addrs,
-                        dialed_inviter_addresses,
-                        diagnostics,
-                        PairingDiscoveredAddressSource::KademliaClosestPeer,
-                    );
-                }
-            }
-        }
-        kad::QueryResult::GetRecord(Ok(kad::GetRecordOk::FoundRecord(peer_record))) => {
-            match pairing_inviter_addresses_from_kademlia_record(
-                offer,
-                inviter_peer,
-                peer_record.record.value.as_slice(),
-            ) {
-                Ok(addresses) => {
-                    dial_pairing_inviter_addresses(
-                        node,
-                        inviter_peer,
-                        addresses,
-                        dialed_inviter_addresses,
-                        diagnostics,
-                        PairingDiscoveredAddressSource::KademliaPeerRecord,
-                    );
-                }
-                Err(error) => {
-                    diagnostics.record_discovery_query_failure(&error);
-                }
-            }
-        }
-        kad::QueryResult::GetProviders(Err(error)) => {
-            diagnostics.record_discovery_query_failure(&error);
-        }
-        kad::QueryResult::GetRecord(Err(error)) => {
-            diagnostics.record_discovery_query_failure(&error);
-        }
-        _ => {}
-    }
-}
-
-fn dial_pairing_inviter_addresses(
-    node: &mut p2p_vpn::runtime::p2p::P2pNode,
-    inviter_peer: Libp2pPeerId,
-    addresses: impl IntoIterator<Item = Multiaddr>,
-    dialed_inviter_addresses: &mut HashSet<Multiaddr>,
-    diagnostics: &mut PairingAcceptDiagnostics,
-    source: PairingDiscoveredAddressSource,
-) {
-    for address in addresses {
-        let Some(dial_address) = pairing_dial_address(inviter_peer, address) else {
-            continue;
-        };
-        if !dialed_inviter_addresses.insert(dial_address.clone()) {
-            continue;
-        }
-        diagnostics.record_discovered_inviter_address(source);
-        if let Err(error) = node.swarm.dial(dial_address.clone()) {
-            if dial_address
-                .iter()
-                .any(|protocol| matches!(protocol, Protocol::P2pCircuit))
-            {
-                diagnostics.record_relayed_dial_start_failure(&error);
-            } else {
-                diagnostics.record_dial_error(Some(&inviter_peer), &error);
-            }
-            eprintln!(
-                "pairing dial start failed: source={} address={} error={}",
-                source.as_str(),
-                dial_address,
-                short_diagnostic_error(&error)
-            );
+        PairingAcceptEvent::DialError(error) => eprintln!("pairing dial error: {error}"),
+        PairingAcceptEvent::DialStartFailure { source, address, error } => {
+            eprintln!("pairing dial start failed: source={source} address={address} error={error}");
         }
     }
-}
-
-fn redial_pairing_offer_addresses(
-    node: &mut p2p_vpn::runtime::p2p::P2pNode,
-    inviter_peer: Libp2pPeerId,
-    addresses: &[Multiaddr],
-    dialed_inviter_addresses: &mut HashSet<Multiaddr>,
-    diagnostics: &mut PairingAcceptDiagnostics,
-) {
-    for address in addresses {
-        dialed_inviter_addresses.remove(address);
-    }
-    dial_pairing_inviter_addresses(
-        node,
-        inviter_peer,
-        addresses.iter().cloned(),
-        dialed_inviter_addresses,
-        diagnostics,
-        PairingDiscoveredAddressSource::Offer,
-    );
-}
-
-fn pairing_dial_address(inviter_peer: Libp2pPeerId, address: Multiaddr) -> Option<Multiaddr> {
-    let is_relayed = address
-        .iter()
-        .any(|protocol| matches!(protocol, Protocol::P2pCircuit));
-    if is_relayed {
-        let mut after_circuit = false;
-        let mut target_peer = None;
-        for protocol in &address {
-            match protocol {
-                Protocol::P2pCircuit => after_circuit = true,
-                Protocol::P2p(peer) if after_circuit => target_peer = Some(peer),
-                _ => {}
-            }
-        }
-        return match target_peer {
-            Some(peer) if peer == inviter_peer => Some(address),
-            Some(_) => None,
-            None => address.with_p2p(inviter_peer).ok(),
-        };
-    }
-
-    let mut direct_target_peer = None;
-    for protocol in &address {
-        if let Protocol::P2p(peer) = protocol {
-            if direct_target_peer.is_some() {
-                return None;
-            }
-            direct_target_peer = Some(peer);
-        }
-    }
-
-    if let Some(peer) = direct_target_peer {
-        if peer == inviter_peer {
-            Some(address)
-        } else {
-            None
-        }
-    } else {
-        address.with_p2p(inviter_peer).ok()
-    }
-}
-
-#[derive(Debug, Deserialize, Serialize)]
-struct PairingKademliaPeerAddressRecord {
-    payload: PairingKademliaPeerAddressRecordPayload,
-    signature: Vec<u8>,
-}
-
-#[derive(Debug, Deserialize, Serialize)]
-struct PairingKademliaPeerAddressRecordPayload {
-    version: u8,
-    network_name: String,
-    #[serde(default)]
-    membership_tag: Option<String>,
-    peer_id: String,
-    public_key_protobuf: Vec<u8>,
-    sequence: u64,
-    expires_at_unix_seconds: u64,
-    addresses: Vec<String>,
-}
-
-fn pairing_inviter_addresses_from_kademlia_record(
-    offer: &PairingOffer,
-    inviter_peer: Libp2pPeerId,
-    value: &[u8],
-) -> Result<Vec<Multiaddr>, String> {
-    let record: PairingKademliaPeerAddressRecord =
-        serde_json::from_slice(value).map_err(|error| format!("decode_failed: {error}"))?;
-    let payload_bytes = serde_json::to_vec(&record.payload)
-        .map_err(|error| format!("payload_encode_failed: {error}"))?;
-    if record.payload.version != 1 {
-        return Err("unsupported_version".to_owned());
-    }
-    if record.payload.network_name != offer.payload.network_name {
-        return Err("wrong_network".to_owned());
-    }
-    if record.payload.membership_tag.is_some() {
-        return Err("wrong_membership_scope".to_owned());
-    }
-    if record.payload.peer_id != offer.payload.inviter_peer {
-        return Err("wrong_peer".to_owned());
-    }
-    if record.payload.expires_at_unix_seconds < current_unix_seconds_lossy() {
-        return Err("expired".to_owned());
-    }
-    let offered_public_key_bytes = STANDARD
-        .decode(&offer.payload.inviter_public_key)
-        .map_err(|error| format!("offer_public_key_decode_failed: {error}"))?;
-    if record.payload.public_key_protobuf != offered_public_key_bytes {
-        return Err("wrong_public_key".to_owned());
-    }
-    let public_key = libp2p::identity::PublicKey::try_decode_protobuf(&offered_public_key_bytes)
-        .map_err(|error| format!("public_key_decode_failed: {error:?}"))?;
-    if !public_key.verify(&payload_bytes, &record.signature) {
-        return Err("invalid_signature".to_owned());
-    }
-
-    let addresses = record
-        .payload
-        .addresses
-        .iter()
-        .filter_map(|address| address.parse::<Multiaddr>().ok())
-        .filter_map(|address| pairing_dial_address(inviter_peer, address))
-        .collect::<Vec<_>>();
-    if addresses.is_empty() {
-        return Err("no_addresses".to_owned());
-    }
-
-    Ok(addresses)
-}
-
-fn short_diagnostic_error<E: std::fmt::Debug>(error: &E) -> String {
-    const MAX_LEN: usize = 240;
-
-    let rendered = format!("{error:?}")
-        .replace('\n', " ")
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
-    if rendered.len() <= MAX_LEN {
-        return rendered;
-    }
-
-    format!("{}...", rendered.chars().take(MAX_LEN).collect::<String>())
-}
-
-fn pairing_inviter_addresses(
-    offer: &PairingOffer,
-    inviter_peer: Libp2pPeerId,
-) -> Result<Vec<(Libp2pPeerId, Multiaddr)>, String> {
-    let mut addresses = Vec::new();
-    for address in &offer.payload.inviter_addresses {
-        addresses.push((
-            inviter_peer,
-            address
-                .parse::<Multiaddr>()
-                .map_err(|error| format!("invalid inviter address `{address}`: {error}"))?,
-        ));
-    }
-    for address in &offer.payload.relay_reservations {
-        let reservation = address
-            .parse::<Multiaddr>()
-            .map_err(|error| format!("invalid relay reservation `{address}`: {error}"))?;
-        let dial_address = pairing_dial_address(inviter_peer, reservation)
-            .ok_or_else(|| format!("invalid relay reservation target `{address}`"))?;
-        addresses.push((inviter_peer, dial_address));
-    }
-    Ok(addresses)
-}
-
-fn pairing_bootstrap_peers(offer: &PairingOffer) -> Result<Vec<(Libp2pPeerId, Multiaddr)>, String> {
-    let bootstrap_peers = if offer.payload.bootstrap_peers.is_empty()
-        && offer.payload.discovery.kademlia
-        && offer.payload.discovery.kademlia_protocol == PUBLIC_IPFS_KADEMLIA_PROTOCOL
-    {
-        p2p_vpn::config::public_ipfs_bootstrap_peer_configs()
-    } else {
-        offer.payload.bootstrap_peers.clone()
-    };
-
-    bootstrap_peers
-        .iter()
-        .map(|peer| {
-            peer.peer_address()
-                .map_err(|error| format!("invalid bootstrap peer in offer: {error:?}"))
-        })
-        .collect()
 }
 
 impl From<EndpointArg> for InitPeer {
@@ -15113,172 +14414,6 @@ mod tests {
         assert_eq!(explicit.network.vpn_ip.as_deref(), Some("10.42.0.2"));
     }
 
-    #[test]
-    fn pairing_accept_diagnostics_summary_includes_route_context() {
-        let inviter = NodeIdentity::generate_ed25519().expect("identity");
-        let inviter_peer = inviter.peer_id.parse().expect("peer id");
-        let direct_address = "/ip4/127.0.0.1/tcp/1".parse().expect("direct address");
-        let relayed_address = "/ip4/127.0.0.1/tcp/1/p2p-circuit"
-            .parse()
-            .expect("relayed address");
-        let mut diagnostics = PairingAcceptDiagnostics::new(
-            &[
-                (inviter_peer, direct_address),
-                (inviter_peer, relayed_address),
-            ],
-            2,
-        );
-
-        diagnostics.record_request_attempt();
-        diagnostics.record_outbound_failure(&"no address available");
-        diagnostics.record_dial_error(None, &"connection refused");
-        diagnostics.record_relayed_dial_start_failure(&"missing relay reservation");
-
-        let summary = diagnostics.summary();
-        assert!(summary.contains("inviter_hints=2"));
-        assert!(summary.contains("relayed_inviter_hints=1"));
-        assert!(summary.contains("bootstrap_peers=2"));
-        assert!(summary.contains("request_attempts=1"));
-        assert!(summary.contains("outbound_failures=1"));
-        assert!(summary.contains("dial_errors=1"));
-        assert!(summary.contains("relayed_dial_start_failures=1"));
-        assert!(summary.contains("last_outbound_failure=\"no address available\""));
-        assert!(summary.contains("last_dial_error=unknown peer: \"connection refused\""));
-    }
-
-    #[test]
-    fn pairing_bootstrap_peers_expands_public_ipfs_defaults_for_compact_offer() {
-        let inviter = NodeIdentity::generate_ed25519().expect("inviter identity");
-        let offer = PairingOffer {
-            payload: p2p_vpn::pairing::PairingOfferPayload {
-                version: 1,
-                network_name: "lab".to_owned(),
-                inviter_public_key: STANDARD
-                    .encode(inviter.public_key_protobuf().expect("public key")),
-                inviter_peer: inviter.peer_id,
-                rendezvous_token: "BwcHBwcHBwcHBwcHBwcHBw".to_owned(),
-                issued_at_unix_seconds: 1_000,
-                expires_at_unix_seconds: 1_600,
-                acceptance_mode: p2p_vpn::pairing::PairingAcceptanceMode::FileBearer,
-                inviter_addresses: Vec::new(),
-                bootstrap_peers: Vec::new(),
-                relay_reservations: Vec::new(),
-                discovery: DiscoveryConfig::default(),
-                protocols: p2p_vpn::pairing::PairingProtocols::default(),
-            },
-            signature: String::new(),
-        };
-
-        let peers = pairing_bootstrap_peers(&offer).expect("bootstrap peers");
-
-        assert_eq!(
-            peers.len(),
-            p2p_vpn::config::PUBLIC_IPFS_BOOTSTRAP_PEERS.len()
-        );
-    }
-
-    #[test]
-    fn pairing_dial_address_accepts_direct_and_relayed_inviter_targets() {
-        let inviter = NodeIdentity::generate_ed25519().expect("inviter identity");
-        let relay = NodeIdentity::generate_ed25519().expect("relay identity");
-        let other = NodeIdentity::generate_ed25519().expect("other identity");
-        let inviter_peer: Libp2pPeerId = inviter.peer_id.parse().expect("inviter peer");
-        let relay_peer: Libp2pPeerId = relay.peer_id.parse().expect("relay peer");
-        let other_peer: Libp2pPeerId = other.peer_id.parse().expect("other peer");
-
-        let direct = "/ip4/127.0.0.1/tcp/1".parse().expect("direct address");
-        assert_eq!(
-            pairing_dial_address(inviter_peer, direct)
-                .expect("direct target")
-                .to_string(),
-            format!("/ip4/127.0.0.1/tcp/1/p2p/{inviter_peer}")
-        );
-
-        let relayed_base = format!("/ip4/127.0.0.1/tcp/2/p2p/{relay_peer}/p2p-circuit")
-            .parse()
-            .expect("relayed base");
-        assert_eq!(
-            pairing_dial_address(inviter_peer, relayed_base)
-                .expect("relayed target")
-                .to_string(),
-            format!("/ip4/127.0.0.1/tcp/2/p2p/{relay_peer}/p2p-circuit/p2p/{inviter_peer}")
-        );
-
-        let wrong_relayed_target =
-            format!("/ip4/127.0.0.1/tcp/2/p2p/{relay_peer}/p2p-circuit/p2p/{other_peer}")
-                .parse()
-                .expect("wrong target");
-        assert!(pairing_dial_address(inviter_peer, wrong_relayed_target).is_none());
-    }
-
-    #[test]
-    fn pairing_inviter_addresses_from_kademlia_record_verifies_signed_payload() {
-        let inviter = NodeIdentity::generate_ed25519().expect("inviter identity");
-        let inviter_peer: Libp2pPeerId = inviter.peer_id.parse().expect("inviter peer");
-        let config = Config {
-            network: p2p_vpn::config::NetworkConfig {
-                dns: p2p_vpn::dns::DnsConfig::default(),
-                name: "lab".to_owned(),
-                local_peer: inviter.peer_id.clone(),
-                private_key: Some(inviter.private_key.clone()),
-                membership_key: Some("CQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQk=".to_owned()),
-                previous_membership_tags: Vec::new(),
-                member_records: Vec::new(),
-                vpn_ip: Some("10.42.0.1".to_owned()),
-                routes: Vec::new(),
-                listen_addresses: Vec::new(),
-                external_addresses: Vec::new(),
-                bootstrap_peers: Vec::new(),
-                discovery: DiscoveryConfig {
-                    mdns: true,
-                    kademlia: true,
-                    kademlia_provider_advertisement: true,
-                    kademlia_protocol: "/p2p-vpn/kad/1".to_owned(),
-                    dcutr: true,
-                    autonat: true,
-                },
-                relay: RelayConfig::default(),
-                packet_plane: PacketPlaneConfig::default(),
-            },
-            interface: p2p_vpn::config::InterfaceConfig {
-                name: "pv0".to_owned(),
-                mtu: 1280,
-            },
-            peers: Vec::new(),
-            queue: QueueConfig::default(),
-            resources: ResourceConfig::default(),
-        };
-        let offer = export_pairing_offer(&config, PairingOfferOptions::default()).expect("offer");
-        let payload = PairingKademliaPeerAddressRecordPayload {
-            version: 1,
-            network_name: "lab".to_owned(),
-            membership_tag: None,
-            peer_id: inviter.peer_id.clone(),
-            public_key_protobuf: inviter.public_key_protobuf().expect("public key"),
-            sequence: 42,
-            expires_at_unix_seconds: current_unix_seconds_lossy() + 60,
-            addresses: vec!["/ip4/127.0.0.1/tcp/9".to_owned()],
-        };
-        let payload_bytes = serde_json::to_vec(&payload).expect("payload json");
-        let record = PairingKademliaPeerAddressRecord {
-            payload,
-            signature: inviter.sign(&payload_bytes).expect("signature"),
-        };
-        let value = serde_json::to_vec(&record).expect("record json");
-
-        let addresses =
-            pairing_inviter_addresses_from_kademlia_record(&offer, inviter_peer, &value)
-                .expect("signed addresses");
-
-        assert_eq!(
-            addresses,
-            vec![
-                format!("/ip4/127.0.0.1/tcp/9/p2p/{inviter_peer}")
-                    .parse()
-                    .expect("address")
-            ]
-        );
-    }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn live_pair_accept_reports_diagnostics_on_timeout() {
@@ -15321,18 +14456,33 @@ mod tests {
         let offer =
             export_pairing_offer(&inviter_config, PairingOfferOptions::default()).expect("offer");
 
-        let error = live_pair_accept(
+        let error = accept_pairing_offer(
             &offer,
-            joiner_identity,
-            1280,
-            1,
-            None,
-            Some("10.42.0.2".to_owned()),
-            Vec::new(),
+            PairingAcceptOptions {
+                request: PairingRequestOptions {
+                    identity: joiner_identity,
+                    requested_vpn_ip: Some("10.42.0.2".to_owned()),
+                    requested_routes: Vec::new(),
+                },
+                requested_hostname: None,
+                mtu: 1280,
+                timeout: Duration::from_secs(1),
+            },
+            report_pairing_accept,
         )
         .await
         .expect_err("unreachable inviter should time out");
 
+        let p2p_vpn::runtime::pairing_accept::PairingAcceptError::Timeout {
+            timeout,
+            ref diagnostics,
+        } = error else {
+            panic!("expected typed timeout, got {error:?}");
+        };
+        assert_eq!(timeout, Duration::from_secs(1));
+        assert_eq!(diagnostics.inviter_address_hints, 1);
+        assert!(diagnostics.request_attempts > 0);
+        let error = error.to_string();
         assert!(error.contains("timed out after 1 seconds"));
         assert!(error.contains("pairing diagnostics:"));
         assert!(error.contains("inviter_hints=1"));
@@ -15480,20 +14630,26 @@ mod tests {
 
         let requested_vpn_ip =
             pairing_requested_vpn_ip(&joiner_identity, None).expect("generated requested VPN IP");
-        let response = live_pair_accept(
+        let response = accept_pairing_offer(
             &offer,
-            joiner_identity.clone(),
-            1280,
-            5,
-            Some("Worker-2"),
-            Some(requested_vpn_ip.clone()),
-            vec![RouteConfig {
-                prefix: "10.42.0.2/32".to_owned(),
-                metric: 100,
-            }],
+            PairingAcceptOptions {
+                request: PairingRequestOptions {
+                    identity: joiner_identity.clone(),
+                    requested_vpn_ip: Some(requested_vpn_ip.clone()),
+                    requested_routes: vec![RouteConfig {
+                        prefix: "10.42.0.2/32".to_owned(),
+                        metric: 100,
+                    }],
+                },
+                requested_hostname: Some("Worker-2".to_owned()),
+                mtu: 1280,
+                timeout: Duration::from_secs(5),
+            },
+            report_pairing_accept,
         )
         .await
-        .expect("live response");
+        .expect("live response")
+        .response;
 
         inviter_thread.join().expect("inviter thread");
         let (requested_hostname, requested_routes) =
@@ -15519,8 +14675,30 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    #[allow(clippy::too_many_lines)]
+    async fn live_pair_accept_uses_signed_untagged_address_record() {
+        exercise_pair_accept_bootstrap(PairingBootstrapCase::SignedRecord).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn live_pair_accept_uses_bootstrap_when_offer_has_no_inviter_addresses() {
+        exercise_pair_accept_bootstrap(PairingBootstrapCase::Inviter).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn live_pair_accept_rejects_invalid_response() {
+        exercise_pair_accept_bootstrap(PairingBootstrapCase::InvalidResponse).await;
+    }
+
+    enum PairingBootstrapCase {
+        Inviter,
+        SignedRecord,
+        InvalidResponse,
+    }
+
+    #[allow(clippy::too_many_lines)]
+    async fn exercise_pair_accept_bootstrap(case: PairingBootstrapCase) {
+        use libp2p::kad::store::RecordStore as _;
+
         let inviter_identity = NodeIdentity::generate_ed25519().expect("inviter identity");
         let joiner_identity = NodeIdentity::generate_ed25519().expect("joiner identity");
         let membership_key = "CQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQk=".to_owned();
@@ -15577,10 +14755,60 @@ mod tests {
         })
         .expect("inviter node");
         let listener_address = next_pairing_test_listen_address(&mut inviter.swarm).await;
-        inviter_config.network.bootstrap_peers = vec![BootstrapPeerConfig {
-            id: inviter_identity.peer_id.clone(),
-            address: listener_address.to_string(),
-        }];
+        let mut record_server = None;
+        let bootstrap = if matches!(case, PairingBootstrapCase::SignedRecord) {
+            let identity = NodeIdentity::generate_ed25519().expect("bootstrap identity");
+            let mut server = build_node(&HostConfig {
+                identity: identity.clone(),
+                network_name: "lab".to_owned(),
+                membership_tag: None,
+                mtu: 1280,
+                max_concurrent_control_streams: 16,
+                max_concurrent_packet_streams: 16,
+                listen_addresses: vec!["/ip4/127.0.0.1/tcp/0".parse().expect("listen address")],
+                external_addresses: Vec::new(),
+                bootstrap_peers: Vec::new(),
+                known_peers: Vec::new(),
+                relay_reservations: Vec::new(),
+                relay_server: false,
+                relay_resources: RelayResourceConfig::default(),
+                resources: ResourceConfig::default(),
+                discovery,
+            })
+            .expect("bootstrap node");
+            let address = next_pairing_test_listen_address(&mut server.swarm).await;
+            let dht = &mut server.swarm.behaviour_mut().kad;
+            dht.set_mode(Some(kad::Mode::Server));
+            let value = p2p_vpn::peer_address_record::encode(
+                "lab",
+                None,
+                &inviter_identity,
+                vec![listener_address.clone()],
+                current_unix_seconds_lossy(),
+            )
+            .expect("SDK-published address record");
+            dht.store_mut()
+                .put(kad::Record::new(
+                    p2p_vpn::runtime::p2p::kademlia_peer_addresses_key(
+                        "lab",
+                        None,
+                        inviter_identity.peer_id.parse().expect("inviter peer id"),
+                    ),
+                    value,
+                ))
+                .expect("store signed address record");
+            record_server = Some(server);
+            BootstrapPeerConfig {
+                id: identity.peer_id,
+                address: address.to_string(),
+            }
+        } else {
+            BootstrapPeerConfig {
+                id: inviter_identity.peer_id.clone(),
+                address: listener_address.to_string(),
+            }
+        };
+        inviter_config.network.bootstrap_peers = vec![bootstrap];
         let offer =
             export_pairing_offer(&inviter_config, PairingOfferOptions::default()).expect("offer");
         assert!(offer.payload.inviter_addresses.is_empty());
@@ -15589,18 +14817,31 @@ mod tests {
         response_config.network.listen_addresses = vec![listener_address.to_string()];
 
         let response = {
-            let mut accept = Box::pin(live_pair_accept(
+            let mut accept = Box::pin(accept_pairing_offer(
                 &offer,
-                joiner_identity.clone(),
-                1280,
-                5,
-                None,
-                Some("10.42.0.2".to_owned()),
-                Vec::new(),
+                PairingAcceptOptions {
+                    request: PairingRequestOptions {
+                        identity: joiner_identity.clone(),
+                        requested_vpn_ip: Some("10.42.0.2".to_owned()),
+                        requested_routes: Vec::new(),
+                    },
+                    requested_hostname: None,
+                    mtu: 1280,
+                    timeout: Duration::from_secs(5),
+                },
+                report_pairing_accept,
             ));
             loop {
                 tokio::select! {
-                    result = &mut accept => break result.expect("live response"),
+                    result = &mut accept => break result,
+                    _ = async {
+                        match record_server.as_mut() {
+                            Some(server) => {
+                                let _ = server.swarm.select_next_some().await;
+                            }
+                            None => std::future::pending().await,
+                        }
+                    } => {}
                     event = inviter.swarm.select_next_some() => {
                         if let SwarmEvent::Behaviour(BehaviourEvent::Pairing(
                             libp2p::request_response::Event::Message {
@@ -15608,7 +14849,7 @@ mod tests {
                                 ..
                             },
                         )) = event {
-                            let response = build_pairing_response_at(
+                            let mut response = build_pairing_response_at(
                                 &response_config,
                                 &offer,
                                 PairingResponseOptions {
@@ -15621,6 +14862,9 @@ mod tests {
                                 current_unix_seconds_lossy(),
                             )
                             .expect("response");
+                            if matches!(case, PairingBootstrapCase::InvalidResponse) {
+                                response.signature.clear();
+                            }
                             inviter
                                 .swarm
                                 .behaviour_mut()
@@ -15632,6 +14876,21 @@ mod tests {
                 }
             }
         };
+
+        if matches!(case, PairingBootstrapCase::InvalidResponse) {
+            assert!(matches!(
+                response,
+                Err(p2p_vpn::runtime::pairing_accept::PairingAcceptError::Response(
+                    PairingError::InvalidSignature
+                ))
+            ));
+            return;
+        }
+        let accepted = response.expect("live response");
+        if matches!(case, PairingBootstrapCase::SignedRecord) {
+            assert!(accepted.diagnostics.kademlia_inviter_addresses > 0);
+        }
+        let response = accepted.response;
 
         assert_eq!(response.payload.inviter_peer, inviter_identity.peer_id);
         assert_eq!(response.payload.joiner_peer, joiner_identity.peer_id);
@@ -15755,18 +15014,23 @@ mod tests {
         assert_eq!(offer.payload.relay_reservations.len(), 1);
 
         let response = {
-            let mut accept = Box::pin(live_pair_accept(
+            let mut accept = Box::pin(accept_pairing_offer(
                 &offer,
-                joiner_identity.clone(),
-                1280,
-                10,
-                None,
-                Some("10.42.0.2".to_owned()),
-                Vec::new(),
+                PairingAcceptOptions {
+                    request: PairingRequestOptions {
+                        identity: joiner_identity.clone(),
+                        requested_vpn_ip: Some("10.42.0.2".to_owned()),
+                        requested_routes: Vec::new(),
+                    },
+                    requested_hostname: None,
+                    mtu: 1280,
+                    timeout: Duration::from_secs(10),
+                },
+                report_pairing_accept,
             ));
             loop {
                 tokio::select! {
-                    result = &mut accept => break result.expect("live response"),
+                    result = &mut accept => break result.expect("live response").response,
                     event = relay.swarm.select_next_some() => {
                         let _ = event;
                     }
@@ -15950,14 +15214,19 @@ mod tests {
         let timeout_seconds = live_pairing_relay_timeout().as_secs().max(1);
 
         let response = tokio::time::timeout(live_pairing_relay_timeout(), async {
-            let mut accept = Box::pin(live_pair_accept(
+            let mut accept = Box::pin(accept_pairing_offer(
                 &offer,
-                joiner_identity.clone(),
-                1280,
-                timeout_seconds,
-                None,
-                Some("10.42.0.2".to_owned()),
-                Vec::new(),
+                PairingAcceptOptions {
+                    request: PairingRequestOptions {
+                        identity: joiner_identity.clone(),
+                        requested_vpn_ip: Some("10.42.0.2".to_owned()),
+                        requested_routes: Vec::new(),
+                    },
+                    requested_hostname: None,
+                    mtu: 1280,
+                    timeout: Duration::from_secs(timeout_seconds),
+                },
+                report_pairing_accept,
             ));
             loop {
                 tokio::select! {
@@ -15995,7 +15264,8 @@ mod tests {
         })
         .await
         .map_err(|_| "live pairing timed out".to_owned())?
-        .map_err(|error| format!("live accept failed: {error}"))?;
+        .map_err(|error| format!("live accept failed: {error}"))?
+        .response;
 
         if response.payload.inviter_peer != inviter_identity.peer_id {
             return Err("response inviter peer mismatch".to_owned());
