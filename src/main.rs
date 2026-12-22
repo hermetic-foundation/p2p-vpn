@@ -12,9 +12,10 @@ use clap::{Args as ClapArgs, CommandFactory as _, Parser, Subcommand, ValueEnum}
 use clap_complete::Shell;
 #[cfg(test)]
 use futures::StreamExt as _;
-use libp2p::PeerId as Libp2pPeerId;
 #[cfg(test)]
-use libp2p::{Multiaddr, kad, multiaddr::Protocol, request_response::Message, swarm::SwarmEvent};
+use libp2p::{kad, request_response::Message, swarm::SwarmEvent};
+#[cfg(target_os = "linux")]
+use p2p_vpn::transport::StreamProtocol;
 use p2p_vpn::{
     OVERLAY_FRAGMENTATION_POLICY_LINE, PathKind, PeerId,
     config::{
@@ -79,13 +80,18 @@ use p2p_vpn::{
         service::SERVICE_PROTOCOL,
         tun::{TunAddresses, TunDevice, TunRuntimeConfig, route_advmss},
     },
+    transport::{
+        Multiaddr, PeerId as Libp2pPeerId, Protocol, first_peer_id, is_relayed, stream_path_kind,
+    },
     wire::{HEADER_LEN, MAX_PAYLOAD_LEN, WIRE_VERSION},
 };
 
 #[cfg(test)]
 use p2p_vpn::{
     membership::issue_membership_record_for_subject_at,
-    runtime::p2p::{BehaviourEvent, HostConfig, build_node},
+    runtime::test_fixtures::{
+        Behaviour, BehaviourEvent, HostConfig, build_node, signed_peer_addresses_record,
+    },
 };
 use serde::{Deserialize, Serialize};
 
@@ -271,12 +277,12 @@ enum Command {
         #[arg(long)]
         membership_tag: Option<String>,
         #[arg(long)]
-        peer: libp2p::PeerId,
+        peer: Libp2pPeerId,
         #[arg(long, default_value = PUBLIC_IPFS_KADEMLIA_PROTOCOL)]
         kademlia_protocol: String,
         /// Pinned bootstrap multiaddr (repeatable); replaces the default seed list.
         #[arg(long)]
-        bootstrap: Vec<libp2p::Multiaddr>,
+        bootstrap: Vec<Multiaddr>,
         /// Additional VPN-owned interface to exclude.
         #[arg(long)]
         owned_interface: Option<String>,
@@ -294,18 +300,18 @@ enum Command {
         kademlia_protocol: String,
         /// Pinned bootstrap multiaddr (repeatable); replaces the default seed list.
         #[arg(long)]
-        bootstrap: Vec<libp2p::Multiaddr>,
+        bootstrap: Vec<Multiaddr>,
         /// Additional VPN-owned interface to exclude from LAN and public discovery.
         #[arg(long)]
         owned_interface: Option<String>,
         /// Override an authenticated relay lookup with this pinned public WebRTC Direct entrance.
         #[arg(long = "relay-entrance", alias = "public-relay-entrance")]
-        public_relay_entrance: Vec<libp2p::Multiaddr>,
+        public_relay_entrance: Vec<Multiaddr>,
         /// Pin a native TCP/QUIC alias on the same public host and relay ID as a --relay-entrance.
         /// Required for companion-owned egress of an incoming browser inviter reservation.
         /// The first alias is used when the browser does not name a relay.
         #[arg(long = "relay-native-alias")]
-        relay_native_aliases: Vec<libp2p::Multiaddr>,
+        relay_native_aliases: Vec<Multiaddr>,
         /// Public-only JSON permit for one exact browser-owned relay reservation.
         #[arg(long)]
         relay_advertisement_permit: Option<PathBuf>,
@@ -1200,7 +1206,7 @@ async fn run_cli() -> Result<(), String> {
         } => {
             use p2p_vpn::runtime::browser_host::{DiscoveryRequest, discover};
 
-            let protocol = libp2p::StreamProtocol::try_from_owned(kademlia_protocol)
+            let protocol = StreamProtocol::try_from_owned(kademlia_protocol)
                 .map_err(|error| error.to_string())?;
             let candidates = discover(DiscoveryRequest {
                 network_name: &network,
@@ -1230,7 +1236,7 @@ async fn run_cli() -> Result<(), String> {
         } => {
             use p2p_vpn::runtime::browser_host::http::Server;
 
-            let protocol = libp2p::StreamProtocol::try_from_owned(kademlia_protocol)
+            let protocol = StreamProtocol::try_from_owned(kademlia_protocol)
                 .map_err(|error| error.to_string())?;
             let mut server = Server::bind_with_approved_relays(
                 &assets,
@@ -4670,7 +4676,7 @@ fn init_relay_reservations(relays: &[EndpointArg]) -> Result<Vec<String>, String
 fn relay_reservation_address(relay: &EndpointArg) -> Result<String, String> {
     let peer = relay
         .id
-        .parse::<libp2p::PeerId>()
+        .parse::<Libp2pPeerId>()
         .map_err(|error| format!("relay peer id {} is invalid: {error}", relay.id))?;
     let Some(address) = &relay.address else {
         return Err(format!(
@@ -4679,20 +4685,17 @@ fn relay_reservation_address(relay: &EndpointArg) -> Result<String, String> {
         ));
     };
     let mut address = address
-        .parse::<libp2p::Multiaddr>()
+        .parse::<Multiaddr>()
         .map_err(|error| format!("relay peer address for {} is invalid: {error:?}", relay.id))?;
 
-    if address
-        .iter()
-        .any(|protocol| matches!(protocol, libp2p::multiaddr::Protocol::P2pCircuit))
-    {
+    if is_relayed(&address) {
         return Err(format!(
             "relay peer {} address must be the relay's direct address, without /p2p-circuit",
             relay.id
         ));
     }
 
-    match relay_peer_target(&address) {
+    match first_peer_id(&address) {
         Some(actual) if actual == peer => {}
         Some(actual) => {
             return Err(format!(
@@ -4700,18 +4703,11 @@ fn relay_reservation_address(relay: &EndpointArg) -> Result<String, String> {
                 relay.id
             ));
         }
-        None => address.push(libp2p::multiaddr::Protocol::P2p(peer)),
+        None => address.push(Protocol::P2p(peer)),
     }
-    address.push(libp2p::multiaddr::Protocol::P2pCircuit);
+    address.push(Protocol::P2pCircuit);
 
     Ok(address.to_string())
-}
-
-fn relay_peer_target(address: &libp2p::Multiaddr) -> Option<libp2p::PeerId> {
-    address.iter().find_map(|protocol| match protocol {
-        libp2p::multiaddr::Protocol::P2p(peer) => Some(peer),
-        _ => None,
-    })
 }
 
 fn status(path: &PathBuf) -> Result<(), String> {
@@ -4927,7 +4923,7 @@ async fn mtu_lines_live(config: &Config, timeout: Duration) -> Result<Vec<String
     for peer in &config.peers {
         let peer_id = peer
             .id
-            .parse::<libp2p::PeerId>()
+            .parse::<Libp2pPeerId>()
             .expect("mtu config is valid");
         match Box::pin(query_peer_status(config, peer_id, timeout)).await {
             Ok(status) => push_peer_live_mtu_lines(&mut lines, &status, local_mtu),
@@ -4950,7 +4946,7 @@ fn push_configured_mtu_path_lines(lines: &mut Vec<String>, config: &Config) {
                     "path mtu candidate: {} {} estimated_mtu {} address {}",
                     peer.id,
                     path_name(kind),
-                    configured_path_mtu_estimate(kind, effective_mtu),
+                    kind.initial_mtu(effective_mtu),
                     address
                 )),
                 Err(error) => lines.push(format!(
@@ -4974,7 +4970,7 @@ fn push_peer_live_mtu_lines(lines: &mut Vec<String>, status: &RemotePeerStatus, 
     let preferred_path = PathKind::from_wire_name(&status.capabilities.preferred_path)
         .unwrap_or(PathKind::DirectQuicStream);
     let peer_mtu = status.service.effective_mtu.min(local_mtu);
-    let path_mtu = configured_path_mtu_estimate(preferred_path, peer_mtu);
+    let path_mtu = preferred_path.initial_mtu(peer_mtu);
 
     lines.push(format!(
         "peer live mtu: {} effective_mtu {} negotiated_mtu {} preferred_path {} path_mtu_estimate {} wire_max_payload {} packet_plane_max_payload {} packet_plane_overhead {}",
@@ -5231,7 +5227,7 @@ async fn peer_lines_live(config: &Config, timeout: Duration) -> Result<Vec<Strin
     for peer in &config.peers {
         let peer_id = peer
             .id
-            .parse::<libp2p::PeerId>()
+            .parse::<Libp2pPeerId>()
             .expect("peer list config is valid");
         match Box::pin(query_peer_status(config, peer_id, timeout)).await {
             Ok(status) => push_peer_live_status_lines(&mut lines, &status),
@@ -5444,7 +5440,7 @@ fn push_configured_path_lines(lines: &mut Vec<String>, config: &Config) -> Resul
         for address in &peer.addresses {
             let kind = path_kind_for_multiaddr(address)?;
             candidate_count = candidate_count.saturating_add(1);
-            let estimated_mtu = configured_path_mtu_estimate(kind, config.effective_packet_mtu());
+            let estimated_mtu = kind.initial_mtu(config.effective_packet_mtu());
             lines.push(format!(
                 "peer path candidate: {} {} score {} estimated_mtu {} address {}",
                 peer.id,
@@ -5472,7 +5468,7 @@ async fn path_lines_live(config: &Config, timeout: Duration) -> Result<Vec<Strin
     for peer in &config.peers {
         let peer_id = peer
             .id
-            .parse::<libp2p::PeerId>()
+            .parse::<Libp2pPeerId>()
             .expect("path config is valid");
         match Box::pin(query_peer_status(config, peer_id, timeout)).await {
             Ok(status) => push_peer_live_path_lines(&mut lines, &status),
@@ -5495,8 +5491,7 @@ fn push_peer_live_path_lines(lines: &mut Vec<String>, status: &RemotePeerStatus)
         || status.service.supports_quic_datagrams
         || status.service.supports_native_quic_datagrams;
     let path_probe_ready = !preferred_path.requires_quic_datagrams() || packet_datagram_ready;
-    let estimated_path_mtu =
-        configured_path_mtu_estimate(preferred_path, status.service.effective_mtu);
+    let estimated_path_mtu = preferred_path.initial_mtu(status.service.effective_mtu);
 
     lines.push(format!(
         "peer live path: {} reachable preferred {} score {} mtu {} path_mtu_estimate {} reported_selected_path {} reported_selected_path_score {} reported_selected_path_mtu {} reported_selected_path_rtt_ms {} quic_datagrams {} native_quic_datagrams {} owned_udp_packet_plane {} owned_quic_packet_plane {} path_probe_ready {} operational_ready {} operational_reason {}",
@@ -5635,53 +5630,11 @@ const fn service_supports_datagram_packet_path(
         || status.supports_owned_quic_packet_plane
 }
 
-const fn configured_path_mtu_estimate(kind: PathKind, mtu: u16) -> u16 {
-    match kind {
-        PathKind::CircuitRelay => {
-            if mtu < 1_200 {
-                mtu
-            } else {
-                1_200
-            }
-        }
-        PathKind::DirectUdpDatagram
-        | PathKind::DirectQuicDatagram
-        | PathKind::DirectQuicStream
-        | PathKind::DirectTcpStream
-        | PathKind::DirectWebRtcStream => mtu,
-    }
-}
-
 fn path_kind_for_multiaddr(address: &str) -> Result<PathKind, String> {
     let address = address
-        .parse::<libp2p::Multiaddr>()
+        .parse::<Multiaddr>()
         .map_err(|error| format!("failed to parse peer path address: {error:?}"))?;
-
-    if address
-        .iter()
-        .any(|protocol| matches!(protocol, libp2p::multiaddr::Protocol::P2pCircuit))
-    {
-        return Ok(PathKind::CircuitRelay);
-    }
-
-    if address.iter().any(|protocol| {
-        matches!(
-            protocol,
-            libp2p::multiaddr::Protocol::Quic | libp2p::multiaddr::Protocol::QuicV1
-        )
-    }) {
-        return Ok(PathKind::DirectQuicStream);
-    }
-
-    if address.iter().any(|protocol| {
-        matches!(
-            protocol,
-            libp2p::multiaddr::Protocol::WebRTCDirect | libp2p::multiaddr::Protocol::WebRTC
-        )
-    }) {
-        return Ok(PathKind::DirectWebRtcStream);
-    }
-    Ok(PathKind::DirectTcpStream)
+    Ok(stream_path_kind(&address))
 }
 
 async fn capabilities(path: &PathBuf, live: bool, timeout_seconds: u64) -> Result<(), String> {
@@ -5772,7 +5725,7 @@ async fn capability_lines_live(config: &Config, timeout: Duration) -> Result<Vec
     for peer in &config.peers {
         let peer_id = peer
             .id
-            .parse::<libp2p::PeerId>()
+            .parse::<Libp2pPeerId>()
             .expect("capability config is valid");
         match Box::pin(query_peer_status(config, peer_id, timeout)).await {
             Ok(status) => {
@@ -5894,7 +5847,7 @@ async fn peer_status(path: &PathBuf, peer: &str, timeout_seconds: u64) -> Result
         .validate_runtime()
         .map_err(|error| format!("config is not runtime-ready: {error:?}"))?;
     let peer = peer
-        .parse::<libp2p::PeerId>()
+        .parse::<Libp2pPeerId>()
         .map_err(|error| format!("failed to parse peer id: {error}"))?;
     let status = Box::pin(query_peer_status(
         &config,
@@ -6092,19 +6045,16 @@ fn relay_check_candidate_input(args: &RelayCheckArgs) -> Result<String, String> 
 }
 
 async fn relay_dcutr_listen(args: RelayDcutrListenArgs) -> Result<(), String> {
-    let relay_candidate = args
-        .relay_candidate
-        .parse::<libp2p::Multiaddr>()
-        .map_err(|error| {
-            let message = format!("failed to parse --relay-candidate: {error}");
-            if let Some(output) = &args.write_report
-                && let Err(report_error) =
-                    write_public_dcutr_listen_report(&args, None, None, Some(&message), output)
-            {
-                return format!("{message}; additionally failed to write report: {report_error}");
-            }
-            message
-        })?;
+    let relay_candidate = args.relay_candidate.parse::<Multiaddr>().map_err(|error| {
+        let message = format!("failed to parse --relay-candidate: {error}");
+        if let Some(output) = &args.write_report
+            && let Err(report_error) =
+                write_public_dcutr_listen_report(&args, None, None, Some(&message), output)
+        {
+            return format!("{message}; additionally failed to write report: {report_error}");
+        }
+        message
+    })?;
     let listener = match start_public_dcutr_listener(
         &relay_candidate,
         Duration::from_secs(args.reservation_timeout_seconds.max(1)),
@@ -6356,7 +6306,7 @@ fn public_dcutr_dial_report_json<'a>(
 fn relay_check_candidate_multiaddrs(
     raw: &str,
     max_validation_candidates: Option<usize>,
-) -> Result<Vec<libp2p::Multiaddr>, String> {
+) -> Result<Vec<Multiaddr>, String> {
     let candidate_limit = if max_validation_candidates.is_some() {
         RELAY_CHECK_CAPPED_INPUT_LIMIT
     } else {
@@ -6864,15 +6814,12 @@ fn public_relay_probe_winner(
 
 fn relay_candidate_endpoint_arg(address: &str) -> Result<EndpointArg, String> {
     let address = address
-        .parse::<libp2p::Multiaddr>()
+        .parse::<Multiaddr>()
         .map_err(|error| format!("validated relay candidate is not a multiaddr: {error}"))?;
-    if address
-        .iter()
-        .any(|protocol| matches!(protocol, libp2p::multiaddr::Protocol::P2pCircuit))
-    {
+    if is_relayed(&address) {
         return Err("validated relay candidate must be a direct relay address".to_owned());
     }
-    let relay = relay_peer_target(&address)
+    let relay = first_peer_id(&address)
         .ok_or_else(|| "validated relay candidate is missing /p2p/RELAY".to_owned())?;
     Ok(EndpointArg {
         id: relay.to_string(),
@@ -7109,7 +7056,7 @@ fn validate_relay_scan_args(args: &RelayScanArgs) -> Result<(), String> {
 }
 
 fn write_public_relay_candidates(
-    candidates: &[libp2p::Multiaddr],
+    candidates: &[Multiaddr],
     output: &Path,
     force: bool,
 ) -> Result<(), String> {
@@ -7260,7 +7207,7 @@ fn public_relay_scan_report_json<'a>(
 
 fn relay_scan_candidate_multiaddrs(
     report: &p2p_vpn::runtime::bootstrap_check::PublicRelayScanReport,
-) -> Result<Vec<libp2p::Multiaddr>, String> {
+) -> Result<Vec<Multiaddr>, String> {
     let addresses = report
         .candidates
         .iter()
@@ -7284,13 +7231,13 @@ fn relay_scan_candidate_multiaddrs(
 }
 
 fn order_relay_validation_candidates(
-    candidates: Vec<libp2p::Multiaddr>,
+    candidates: Vec<Multiaddr>,
     context: &str,
-) -> Result<Vec<libp2p::Multiaddr>, String> {
+) -> Result<Vec<Multiaddr>, String> {
     let parsed = candidates
         .into_iter()
         .map(|address| {
-            let peer = relay_peer_target(&address)
+            let peer = first_peer_id(&address)
                 .ok_or_else(|| format!("{context} {address} is missing /p2p/RELAY"))?;
             Ok((peer, address))
         })
@@ -7300,9 +7247,9 @@ fn order_relay_validation_candidates(
 }
 
 fn filter_relay_validation_candidates(
-    candidates: Vec<libp2p::Multiaddr>,
+    candidates: Vec<Multiaddr>,
     reachability: RelayCandidateReachability,
-) -> (Vec<libp2p::Multiaddr>, Vec<SkippedRelayCandidate>) {
+) -> (Vec<Multiaddr>, Vec<SkippedRelayCandidate>) {
     let mut kept = Vec::new();
     let mut skipped = Vec::new();
 
@@ -7332,9 +7279,9 @@ struct RelayValidationLimit {
 }
 
 fn limit_relay_validation_candidates(
-    mut candidates: Vec<libp2p::Multiaddr>,
+    mut candidates: Vec<Multiaddr>,
     max_validation_candidates: Option<usize>,
-) -> (Vec<libp2p::Multiaddr>, Option<RelayValidationLimit>) {
+) -> (Vec<Multiaddr>, Option<RelayValidationLimit>) {
     let Some(max_validation_candidates) = max_validation_candidates else {
         return (candidates, None);
     };
@@ -7366,28 +7313,20 @@ fn local_udp_route_available(bind: &str, target: &str) -> bool {
         .is_ok()
 }
 
-fn candidate_requires_ipv4(candidate: &libp2p::Multiaddr) -> bool {
-    candidate.iter().any(|protocol| {
-        matches!(
-            protocol,
-            libp2p::multiaddr::Protocol::Ip4(_) | libp2p::multiaddr::Protocol::Dns4(_)
-        )
-    })
+fn candidate_requires_ipv4(candidate: &Multiaddr) -> bool {
+    candidate
+        .iter()
+        .any(|protocol| matches!(protocol, Protocol::Ip4(_) | Protocol::Dns4(_)))
 }
 
-fn candidate_requires_ipv6(candidate: &libp2p::Multiaddr) -> bool {
-    candidate.iter().any(|protocol| {
-        matches!(
-            protocol,
-            libp2p::multiaddr::Protocol::Ip6(_) | libp2p::multiaddr::Protocol::Dns6(_)
-        )
-    })
+fn candidate_requires_ipv6(candidate: &Multiaddr) -> bool {
+    candidate
+        .iter()
+        .any(|protocol| matches!(protocol, Protocol::Ip6(_) | Protocol::Dns6(_)))
 }
 
-fn round_robin_candidates_by_peer(
-    candidates: Vec<(libp2p::PeerId, libp2p::Multiaddr)>,
-) -> Vec<libp2p::Multiaddr> {
-    let mut grouped: Vec<(libp2p::PeerId, Vec<libp2p::Multiaddr>)> = Vec::new();
+fn round_robin_candidates_by_peer(candidates: Vec<(Libp2pPeerId, Multiaddr)>) -> Vec<Multiaddr> {
+    let mut grouped: Vec<(Libp2pPeerId, Vec<Multiaddr>)> = Vec::new();
     for (peer, address) in candidates {
         if grouped
             .iter()
@@ -7425,13 +7364,12 @@ fn round_robin_candidates_by_peer(
     ordered
 }
 
-fn relay_candidate_validation_rank(candidate: &libp2p::Multiaddr) -> u8 {
-    u8::from(!candidate.iter().any(|protocol| {
-        matches!(
-            protocol,
-            libp2p::multiaddr::Protocol::Quic | libp2p::multiaddr::Protocol::QuicV1
-        )
-    }))
+fn relay_candidate_validation_rank(candidate: &Multiaddr) -> u8 {
+    u8::from(
+        !candidate
+            .iter()
+            .any(|protocol| matches!(protocol, Protocol::Quic | Protocol::QuicV1)),
+    )
 }
 
 fn relay_scan_config(
@@ -14779,23 +14717,15 @@ mod tests {
             let address = next_pairing_test_listen_address(&mut server.swarm).await;
             let dht = &mut server.swarm.behaviour_mut().kad;
             dht.set_mode(Some(kad::Mode::Server));
-            let value = p2p_vpn::peer_address_record::encode(
+            let record = signed_peer_addresses_record(
                 "lab",
-                None,
                 &inviter_identity,
                 vec![listener_address.clone()],
                 current_unix_seconds_lossy(),
             )
             .expect("SDK-published address record");
             dht.store_mut()
-                .put(kad::Record::new(
-                    p2p_vpn::runtime::p2p::kademlia_peer_addresses_key(
-                        "lab",
-                        None,
-                        inviter_identity.peer_id.parse().expect("inviter peer id"),
-                    ),
-                    value,
-                ))
+                .put(record)
                 .expect("store signed address record");
             record_server = Some(server);
             BootstrapPeerConfig {
@@ -15285,9 +15215,7 @@ mod tests {
         Ok(())
     }
 
-    async fn next_pairing_test_listen_address(
-        swarm: &mut libp2p::Swarm<p2p_vpn::runtime::p2p::Behaviour>,
-    ) -> Multiaddr {
+    async fn next_pairing_test_listen_address(swarm: &mut libp2p::Swarm<Behaviour>) -> Multiaddr {
         loop {
             if let SwarmEvent::NewListenAddr { address, .. } = swarm.select_next_some().await {
                 return address;
@@ -15310,7 +15238,7 @@ mod tests {
 
     async fn wait_for_pairing_test_relay_reservation(
         relay: &mut (impl futures::Stream<Item = SwarmEvent<BehaviourEvent>> + Unpin),
-        listener: &mut libp2p::Swarm<p2p_vpn::runtime::p2p::Behaviour>,
+        listener: &mut libp2p::Swarm<Behaviour>,
         relayed_address: Multiaddr,
         relay_peer: Libp2pPeerId,
     ) {

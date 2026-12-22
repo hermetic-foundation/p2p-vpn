@@ -51,11 +51,14 @@ base64 = "0.23.0"
 clap = { version = "4.6.5", features = ["derive"] }
 clap_complete = "4.6.0"
 futures = "0.3.33"
-libp2p = { git = "https://github.com/hermetic-foundation/libp2p-vpn.git", rev = "89aa8829f9ad628701294b8760d75c3f38250810", features = ["kad", "mdns", "relay", "request-response"] }
 p2p_vpn = { package = "libp2p-vpn", git = "https://github.com/hermetic-foundation/libp2p-vpn.git", rev = "89aa8829f9ad628701294b8760d75c3f38250810" }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.151"
 tokio = { version = "1.53.1", features = ["full"] }
+
+[dev-dependencies]
+libp2p = { git = "https://github.com/hermetic-foundation/libp2p-vpn.git", rev = "89aa8829f9ad628701294b8760d75c3f38250810", features = ["kad", "mdns", "relay", "request-response"] }
+p2p_vpn = { package = "libp2p-vpn", git = "https://github.com/hermetic-foundation/libp2p-vpn.git", rev = "89aa8829f9ad628701294b8760d75c3f38250810", features = ["test-fixtures"] }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 hickory-proto = "0.25.2"

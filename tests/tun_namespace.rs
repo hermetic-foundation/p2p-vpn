@@ -27,9 +27,9 @@ use p2p_vpn::{
     runtime::{
         control_socket::query_state,
         forward::Forwarder,
-        p2p::{BehaviourEvent, HostConfig, build_node},
         packet_plane::{PacketPlaneQuicRuntime, PacketPlaneRuntime},
         runner,
+        test_fixtures::{BehaviourEvent, HostConfig, P2pNode, build_node},
         tun::{TunDevice, TunRuntimeConfig},
     },
 };
@@ -4456,7 +4456,7 @@ async fn run_bootstrap_child(
     Ok(())
 }
 
-async fn wait_for_node_ready(node: &mut p2p_vpn::runtime::p2p::P2pNode, config: &Config) {
+async fn wait_for_node_ready(node: &mut P2pNode, config: &Config) {
     let expected_relayed_addresses = expected_relayed_addresses(node, config);
     if expected_relayed_addresses.is_empty() {
         wait_for_listen_address(node).await;
@@ -4496,10 +4496,7 @@ async fn wait_for_node_ready(node: &mut p2p_vpn::runtime::p2p::P2pNode, config: 
     }
 }
 
-fn expected_relayed_addresses(
-    node: &p2p_vpn::runtime::p2p::P2pNode,
-    config: &Config,
-) -> Vec<Multiaddr> {
+fn expected_relayed_addresses(node: &P2pNode, config: &Config) -> Vec<Multiaddr> {
     config
         .relay_reservation_multiaddrs()
         .expect("valid relay reservation addresses")
@@ -4508,7 +4505,7 @@ fn expected_relayed_addresses(
         .collect()
 }
 
-async fn wait_for_listen_address(node: &mut p2p_vpn::runtime::p2p::P2pNode) {
+async fn wait_for_listen_address(node: &mut P2pNode) {
     loop {
         if let SwarmEvent::NewListenAddr { .. } = node.swarm.select_next_some().await {
             return;
