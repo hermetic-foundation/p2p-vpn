@@ -236,38 +236,18 @@ function scheduleForeground() {
   foregroundPoll = Promise.resolve().then(() => driveForeground(peer, controller.signal))
     .catch(async e => {
       if (controller.signal.aborted || busy || peer !== vpn) return;
-      const session = JSON.parse(peer.snapshot());
-      if (reservedAddress) {
-        if (additionalIncomingPeer && peer.relay_reservation_address()) {
-          updateIncomingStatus(session);
+      const action = browserClient.memberFailureAction(peer, { incoming: !!reservedAddress });
+      if (action === 'listen' || action === 'keep') {
+        if (action === 'listen') {
+          updateIncomingStatus(JSON.parse(peer.snapshot()));
           setError(e.message);
-          await backOffForegroundFailure(controller.signal);
-          return;
         }
-        if (session.path_recovery_needed && peer.relay_reservation_address()) {
-          incomingAuthorized = false;
-          render('Waiting for peer');
-          await backOffForegroundFailure(controller.signal);
-          return;
-        }
-        busy = true;
-        try {
-          setError(e.message);
-          await closePeer();
-        } finally {
-          busy = false;
-          render('Disconnected');
-        }
-        return;
-      }
-      // Admission errors are not path failures and must not start discovery.
-      if (!session.path_recovery_needed && session.authorized) {
         await backOffForegroundFailure(controller.signal);
         return;
       }
       busy = true;
       try {
-        if (session.path_recovery_needed) {
+        if (action === 'recover') {
           render('Reconnecting');
           waitingForTraffic = !await recoverPeer(peer, 'loss');
         } else {
@@ -833,18 +813,10 @@ byId('request-form').addEventListener('submit', async event => {
     response.hidden = false;
   } catch (e) {
     setError(e.message);
-    const session = JSON.parse(vpn.snapshot());
-    if (reservedAddress && additionalIncomingPeer) {
-      if (vpn.relay_reservation_address()) updateIncomingStatus(session);
-      else await closePeer();
-      return;
-    }
-    if (session.path_recovery_needed) {
-      if (reservedAddress) {
-        incomingAuthorized = false;
-        if (!vpn.relay_reservation_address()) await closePeer();
-        return;
-      }
+    const action = browserClient.memberFailureAction(vpn, { incoming: !!reservedAddress });
+    if (action === 'listen') {
+      updateIncomingStatus(JSON.parse(vpn.snapshot()));
+    } else if (action === 'recover') {
       try {
         render('Reconnecting');
         waitingForTraffic = !await recoverPeer(vpn, 'demand');
@@ -853,7 +825,7 @@ byId('request-form').addEventListener('submit', async event => {
         setError(reconnectError.message);
         await closePeer();
       }
-    } else if (!session.authorized) {
+    } else if (action === 'close') {
       await closePeer();
     }
   } finally {
