@@ -25,6 +25,8 @@ fi
 scratch=$(mktemp -d)
 trap 'rm -rf -- "$scratch"' EXIT
 sdk=$(nix flake archive --no-write-lock-file --json | jq -er .inputs.sdk.path)
+sdk_tests=$sdk/$browser/tests
+export NODE_PATH="$PWD/$browser/node_modules${NODE_PATH:+:$NODE_PATH}"
 sdk_target=$(realpath -m -- "${P2P_VPN_SDK_TARGET_DIR:-target/sdk-native}")
 wasm_target=$(realpath -m -- "${P2P_VPN_WASM_TARGET_DIR:-target/sdk-wasm}")
 sdk_cargo() {
@@ -87,7 +89,7 @@ if runs host; then
 fi
 if runs relay; then
     isolated node --test "$browser/tests/relay-gateway.mjs"
-    isolated node --test "$browser/tests/browser-to-browser-relay.mjs"
+    isolated node --test "$sdk_tests/browser-to-browser-relay.mjs"
     isolated node --test "$browser/tests/relay-advertisement.mjs"
     isolated node --test "$browser/tests/inviter-reservation-gateway.mjs"
     isolated node --test "$browser/tests/automatic-inviter-relay.mjs"
@@ -101,9 +103,9 @@ if runs relay; then
         ip address add 11.255.48.1/24 dev pv-locator
         ip link set pv-locator up
         exec node --test "$1"
-    ' bash "$browser/tests/code-locator-publication.mjs"
+    ' bash "$sdk_tests/code-locator-publication.mjs"
     P2P_VPN_UNPINNED_PKG="$scratch/hooks" \
-        isolated_underlay node --test "$browser/tests/unpinned-code-inviter.mjs"
+        isolated_underlay node --test "$sdk_tests/unpinned-code-inviter.mjs"
     pairing_seed=$(sdk_cargo test --locked -p libp2p-vpn \
         --test browser_public_pairing_seed --no-run --message-format=json | jq -er '
             select(.reason == "compiler-artifact" and .target.name == "browser_public_pairing_seed")
@@ -113,29 +115,30 @@ if runs relay; then
         isolated node --test "$browser/tests/pairing-relay-companion.mjs"
     for scenario in 'production Chromium' 'checkpoint-paired Chromium' 'legacy Chromium'; do
         P2P_VPN_PAIRING_SEED="$pairing_seed" P2P_VPN_APP_ASSETS="$PWD/$browser/web" \
-            isolated node --test --test-name-pattern="$scenario" "$browser/tests/preferred-interface-handoff.mjs"
+            isolated node --test --test-name-pattern="$scenario" "$sdk_tests/preferred-interface-handoff.mjs"
     done
 fi
 if runs wire; then
-    for scenario in receiver relay incoming-relay checkpoint-transfer; do
-        isolated_underlay node --test --test-concurrency=1 "$browser/tests/$scenario.mjs"
+    for scenario in receiver relay checkpoint-transfer; do
+        isolated_underlay node --test --test-concurrency=1 "$sdk_tests/$scenario.mjs"
     done
+    isolated_underlay node --test --test-concurrency=1 "$browser/tests/incoming-relay.mjs"
 fi
 if runs host; then
     P2P_VPN_TEST_DISCOVERY=1 isolated_underlay node "$browser/tests/native-app.mjs"
 fi
 if runs enrollment; then
     isolation_budget=360s isolated_underlay node --test "$browser/tests/pairing-joiner.mjs"
-    isolated_underlay node --test --test-concurrency=1 "$browser/tests/file-inviter.mjs" \
+    isolated_underlay node --test --test-concurrency=1 "$sdk_tests/file-inviter.mjs" \
         "$browser/tests/file-inviter-ui.mjs"
-    isolated_underlay node --test --test-concurrency=1 "$browser/tests/code-inviter.mjs" \
+    isolated_underlay node --test --test-concurrency=1 "$sdk_tests/code-inviter.mjs" \
         "$browser/tests/code-inviter-ui.mjs" "$browser/tests/existing-code-inviter.mjs"
     CARGO_TARGET_DIR="$wasm_target" cargo build --locked --manifest-path "$sdk/Cargo.toml" -p p2p-vpn-browser \
         --target wasm32-unknown-unknown --features test-hooks --example checkpoint_inviter_fixture
     wasm-bindgen --target web --out-dir "$scratch/checkpoint-issuer" --remove-name-section \
         "$wasm_target/wasm32-unknown-unknown/debug/examples/checkpoint_inviter_fixture.wasm"
     P2P_VPN_CHECKPOINT_INVITER_PKG="$scratch/checkpoint-issuer" \
-        isolated_underlay node --test "$browser/tests/checkpoint-inviter.mjs"
+        isolated_underlay node --test "$sdk_tests/checkpoint-inviter.mjs"
     P2P_VPN_CHECKPOINT_INVITER_NATIVE="$sdk_target/debug/examples/checkpoint_inviter_native" \
         P2P_VPN_CHECKPOINT_RETRY_PKG="$scratch/hooks" \
         isolated node --test "$browser/tests/checkpoint-inviter-live.mjs"
