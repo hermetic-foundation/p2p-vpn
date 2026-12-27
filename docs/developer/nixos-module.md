@@ -173,7 +173,15 @@ The file stores owner-only signed history and is not an encrypted secret envelop
 
 ### Native Artifact
 
-`pair artifacts` emits typed module options on both paired hosts.
+`pair artifacts` requests enrollment data from the daemon and renders
+typed NixOS module options locally. The same command works with older
+daemons that return a `nix` object. The CLI does not use the daemon's
+instance hint.
+
+The CLI uses `--nixos-instance`, then the targeted `--instance`, then
+the network name. For a derived name it replaces characters outside
+`[A-Za-z0-9._-]` with `-`, prefixes `vpn-` if the result does not start
+with a letter or digit, and uses `vpn` for an empty name.
 
 Default module settings are omitted from the rendered file.
 

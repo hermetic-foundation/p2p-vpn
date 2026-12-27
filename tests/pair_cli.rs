@@ -276,7 +276,7 @@ fn pair_artifacts_cli_writes_native_nix_without_json_or_secrets() {
             completed_at_unix_seconds: 1_700_000_100,
         },
         nix: PairRpcNixPlan {
-            instance_name: "runner-mesh".to_owned(),
+            instance_name: "old-daemon-hint".to_owned(),
             network_name: "runner-mesh".to_owned(),
             local_peer: "12D3KooWLocal".to_owned(),
             assigned_vpn_ip: Some("10.42.0.2".to_owned()),
@@ -345,6 +345,7 @@ fn pair_artifacts_cli_writes_native_nix_without_json_or_secrets() {
     assert!(command_output.contains("pairing receipt: transcript-digest"));
     let rendered = fs::read_to_string(&output_path).expect("native Nix artifact");
     assert!(rendered.contains("services.p2p-vpn.instances.\"runner-mesh\""));
+    assert!(!rendered.contains("old-daemon-hint"));
     assert!(rendered.contains("localPeer = \"12D3KooWLocal\";"));
     assert!(rendered.contains("memberPeer = \"12D3KooWRemote\";"));
     assert!(!rendered.contains("\"12D3KooWRemote\" = {"));

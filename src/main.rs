@@ -62,10 +62,9 @@ use p2p_vpn::{
             EnrollmentArtifacts, PairRpcError, PairRpcOperationStatus, PairRpcOutcome,
             PairRpcPhase, PairRpcQueryError, PairRpcRejectionReason, PairRpcRequest,
             PairRpcRequestEnvelope, PairRpcResponseEnvelope, PairRpcResult, PairRpcRole,
-            PairRpcRoute, RuntimeHealth,
-            default_pairing_instance_name as default_nixos_instance_name, query_dns_list,
-            query_dns_resolve, query_dns_status, query_membership_migration,
-            query_membership_resign, query_membership_revoke, query_network_peers, query_pair_rpc,
+            PairRpcRoute, RuntimeHealth, query_dns_list, query_dns_resolve, query_dns_status,
+            query_membership_migration, query_membership_resign, query_membership_revoke,
+            query_network_peers, query_pair_enrollment, query_pair_rpc,
         },
         dns::{DnsLookupType, DnsRuntime, MAX_DNS_CONTROL_LIST_LIMIT},
         forward::session_id_for_peer,
@@ -3137,17 +3136,13 @@ async fn pair_daemon_artifacts(
             output.display()
         ));
     }
-    let result = pair_daemon_rpc(
-        target,
-        PairRpcRequest::PairArtifacts {
-            operation_id: operation_id.to_owned(),
-        },
-    )
-    .await?;
-    let PairRpcResult::Artifacts(reply) = result else {
-        return Err("daemon returned an unexpected pairing artifacts response".to_owned());
-    };
-    let artifacts = EnrollmentArtifacts::try_from(*reply)?;
+    let (socket, timeout) = pair_daemon_target(target)?;
+    let response = query_pair_enrollment(&socket, timeout, operation_id)
+        .await
+        .map_err(|error| pair_rpc_query_error(&socket, error))?;
+    let artifacts = response
+        .into_result()
+        .map_err(|error| pair_rpc_remote_error(&error))?;
     let rendered = render_pair_rpc_nixos_module(
         &artifacts,
         pair_artifact_nixos_instance(target, nixos_instance),
@@ -3798,14 +3793,27 @@ fn validate_pair_accept_outputs(
     Ok(())
 }
 
+fn nixos_instance_character(character: char) -> bool {
+    character.is_ascii_alphanumeric() || matches!(character, '.' | '_' | '-')
+}
+
+fn default_nixos_instance_name(network_name: &str) -> String {
+    let mut name = network_name.replace(|ch| !nixos_instance_character(ch), "-");
+    if name.is_empty() {
+        return "vpn".to_owned();
+    }
+    if !name.starts_with(|ch: char| ch.is_ascii_alphanumeric()) {
+        name.insert_str(0, "vpn-");
+    }
+    name
+}
+
 fn validate_nixos_instance_name(instance: &str) -> Result<(), String> {
     let mut characters = instance.chars();
     let valid = characters
         .next()
         .is_some_and(|character| character.is_ascii_alphanumeric())
-        && characters.all(|character| {
-            character.is_ascii_alphanumeric() || matches!(character, '.' | '_' | '-')
-        });
+        && characters.all(nixos_instance_character);
     if !valid {
         return Err(
             "--nixos-instance must start with an ASCII letter or digit and contain only letters, digits, dots, underscores, or hyphens"
@@ -8821,7 +8829,7 @@ mod tests {
 
     use p2p_vpn::pairing::{PairingResponseOptions, build_pairing_response_at};
     use p2p_vpn::runtime::{
-        control_socket::{PairRpcCompletionArtifacts, PairRpcNixPlan, PairRpcPeer, PairRpcReceipt},
+        control_socket::{PairRpcPeer, PairRpcReceipt},
         packet::AuthorizedPeers,
     };
 
@@ -13741,6 +13749,9 @@ mod tests {
         assert!(rendered.contains("networkName = \"mesh lab\";"));
         assert_eq!(default_nixos_instance_name("mesh lab"), "mesh-lab");
         assert_eq!(default_nixos_instance_name("../lab"), "vpn-..-lab");
+        assert_eq!(default_nixos_instance_name(""), "vpn");
+        assert_eq!(default_nixos_instance_name("a_b.c-d"), "a_b.c-d");
+        assert_eq!(default_nixos_instance_name("a\u{2603}b"), "a-b");
         assert!(
             render_pairing_nixos_module("../mesh", &config, &PairingNixosSecretPaths::default())
                 .expect_err("unsafe instance should fail")
@@ -13801,7 +13812,7 @@ mod tests {
 
     #[test]
     fn render_pair_rpc_nixos_module_emits_minimal_dynamic_fragment() {
-        let artifacts: PairRpcCompletionArtifacts = serde_json::from_value(serde_json::json!({
+        let enrollment: EnrollmentArtifacts = serde_json::from_value(serde_json::json!({
             "receipt": {
                 "network_name": "runner mesh",
                 "local_peer": "12D3KooWLocal",
@@ -13810,50 +13821,43 @@ mod tests {
                 "transcript_sha256": "receipt-digest",
                 "completed_at_unix_seconds": 1_700_000_000_u64
             },
-            "nix": {
-                "instance_name": "runner-mesh",
-                "network_name": "runner mesh",
-                "local_peer": "12D3KooWLocal",
-                "assigned_vpn_ip": "10.42.0.2",
-                "additional_local_routes": [
-                    { "prefix": "10.60.0.0/24", "metric": 20 }
-                ],
-                "peer": {
-                    "id": "12D3KooWRemote",
-                    "name": null,
-                    "vpn_ip": null,
-                    "routes": [
-                        { "prefix": "10.70.0.0/24", "metric": 30 }
-                    ]
-                },
-                "member_records": [
-                    {
-                        "payload": {
-                            "version": 1,
-                            "network_name": "runner mesh",
-                            "member_peer": "12D3KooWLocal",
-                            "member_public_key": "member-public-key",
-                            "issuer_peer": "12D3KooWRemote",
-                            "issuer_public_key": "issuer-public-key",
-                            "membership_epoch": 1,
-                            "sequence": 2,
-                            "revoked": false,
-                            "roles": ["overlay_member", "route_authority"],
-                            "route_grants": [
-                                { "prefix": "10.60.0.0/24", "metric": 20 }
-                            ],
-                            "issued_at_unix_seconds": 1_700_000_000_u64,
-                            "expires_at_unix_seconds": null
-                        },
-                        "signature": "record-signature"
-                    }
-                ],
-                "membership_key_file": "/var/lib/p2p-vpn/runner-mesh/membership.key"
-            }
+            "assigned_vpn_ip": "10.42.0.2",
+            "additional_local_routes": [
+                { "prefix": "10.60.0.0/24", "metric": 20 }
+            ],
+            "peer": {
+                "id": "12D3KooWRemote",
+                "name": null,
+                "vpn_ip": null,
+                "routes": [
+                    { "prefix": "10.70.0.0/24", "metric": 30 }
+                ]
+            },
+            "member_records": [
+                {
+                    "payload": {
+                        "version": 1,
+                        "network_name": "runner mesh",
+                        "member_peer": "12D3KooWLocal",
+                        "member_public_key": "member-public-key",
+                        "issuer_peer": "12D3KooWRemote",
+                        "issuer_public_key": "issuer-public-key",
+                        "membership_epoch": 1,
+                        "sequence": 2,
+                        "revoked": false,
+                        "roles": ["overlay_member", "route_authority"],
+                        "route_grants": [
+                            { "prefix": "10.60.0.0/24", "metric": 20 }
+                        ],
+                        "issued_at_unix_seconds": 1_700_000_000_u64,
+                        "expires_at_unix_seconds": null
+                    },
+                    "signature": "record-signature"
+                }
+            ],
+            "membership_key_file": "/var/lib/p2p-vpn/runner-mesh/membership.key"
         }))
         .expect("pairing artifacts");
-
-        let enrollment = EnrollmentArtifacts::try_from(artifacts).unwrap();
         let rendered = render_pair_rpc_nixos_module(&enrollment, None).expect("render artifacts");
 
         assert!(rendered.contains("services.p2p-vpn.instances.\"runner-mesh\""));
@@ -13909,8 +13913,7 @@ mod tests {
             1_001,
         )
         .expect("membership revocation");
-        let rpc_grant = grant.into();
-        let artifacts = PairRpcCompletionArtifacts {
+        let enrollment = EnrollmentArtifacts {
             receipt: PairRpcReceipt {
                 network_name: "runner-mesh".to_owned(),
                 local_peer: inviter.peer_id.clone(),
@@ -13919,24 +13922,18 @@ mod tests {
                 transcript_sha256: "receipt-digest".to_owned(),
                 completed_at_unix_seconds: 1_002,
             },
-            nix: PairRpcNixPlan {
-                instance_name: "runner-mesh".to_owned(),
-                network_name: "runner-mesh".to_owned(),
-                local_peer: inviter.peer_id,
-                assigned_vpn_ip: None,
-                additional_local_routes: Vec::new(),
-                peer: PairRpcPeer {
-                    id: joiner.peer_id.clone(),
-                    name: None,
-                    vpn_ip: None,
-                    routes: Vec::new(),
-                },
-                member_records: vec![rpc_grant],
-                membership_key_file: None,
+            assigned_vpn_ip: None,
+            additional_local_routes: Vec::new(),
+            peer: PairRpcPeer {
+                id: joiner.peer_id.clone(),
+                name: None,
+                vpn_ip: None,
+                routes: Vec::new(),
             },
+            member_records: vec![grant],
+            membership_key_file: None,
         };
 
-        let enrollment = EnrollmentArtifacts::try_from(artifacts).unwrap();
         let mut config = pair_rpc_nixos_config(&enrollment);
         let joiner_peer = joiner.peer_id.parse().expect("joiner peer ID");
         assert!(config.peers.is_empty());
